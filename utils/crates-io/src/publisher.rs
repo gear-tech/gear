@@ -170,6 +170,8 @@ impl Publisher {
 
     /// Publish packages
     pub fn publish(&self) -> Result<()> {
+        let mut publish_counter = 0;
+
         for Manifest {
             name,
             path,
@@ -178,6 +180,15 @@ impl Publisher {
         } in self.graph.iter().filter(|m| !m.is_actualized)
         {
             println!("Publishing {path:?}");
+
+            if self.simulator.is_none() && *is_published {
+                publish_counter += 1;
+
+                if publish_counter >= 30 {
+                    std::thread::sleep(std::time::Duration::from_secs(90));
+                }
+            }
+
             let status = crate::publish(&path.to_string_lossy())?;
             if !status.success() {
                 bail!("Failed to publish package {path:?} ...");
