@@ -44,9 +44,13 @@ fn block_driver() -> impl FnMut(BlockNumber, &dyn Fn()) {
 }
 
 #[test]
-fn treasury_tracks_restarted_confirmation_enacts_after_the_decision_period() {
+fn treasury_tracks_treasurer_needs_support_through_confirmation() {
     let voter = AccountKeyring::Alice.to_account_id();
     let beneficiary = AccountKeyring::Bob.to_account_id();
+    let proposal_origin = RuntimeOrigin::from(CustomOrigin::Treasurer).into_caller();
+    let track_id = TracksInfo::track_for(&proposal_origin).unwrap();
+    let track = TracksInfo::info(track_id).unwrap();
+    let endowment = 4 * track.decision_deposit + ENDOWMENT;
     ExtBuilder::default()
         .initial_authorities(vec![bridge_test_authority(
             AccountKeyring::Charlie,
@@ -54,13 +58,10 @@ fn treasury_tracks_restarted_confirmation_enacts_after_the_decision_period() {
         )])
         .stash(STASH)
         .endowed_accounts(vec![voter.clone()])
-        .endowment(ENDOWMENT)
+        .endowment(endowment)
         .build()
         .execute_with(|| {
             let origin = RuntimeOrigin::signed(voter);
-            let proposal_origin = RuntimeOrigin::from(CustomOrigin::SmallTipper).into_caller();
-            let track_id = TracksInfo::track_for(&proposal_origin).unwrap();
-            let track = TracksInfo::info(track_id).unwrap();
             let amount = 10 * UNITS;
             let call = RuntimeCall::Treasury(pallet_treasury::Call::spend {
                 asset_kind: Box::new(()),
@@ -75,24 +76,26 @@ fn treasury_tracks_restarted_confirmation_enacts_after_the_decision_period() {
                 DispatchTime::After(0),
             ));
             assert_ok!(Referenda::place_decision_deposit(origin.clone(), 0));
-            let vote = |aye| {
+            let vote = |balance| {
                 assert_ok!(ConvictionVoting::vote(
                     origin.clone(),
                     0,
                     AccountVote::Standard {
                         vote: Vote {
-                            aye,
+                            aye: true,
                             conviction: Conviction::Locked1x,
                         },
-                        balance: ENDOWMENT * 3 / 4,
+                        balance,
                     },
                 ));
             };
             let ongoing = || Referenda::ensure_ongoing(0).unwrap();
 
-            vote(true);
+            let below_floor = endowment / 200;
+            let above_threshold = endowment * 3 / 4;
+            vote(below_floor);
             let first = 1 + track.prepare_period;
-            let first_deadline = first + track.confirm_period;
+            let first_deadline = first + 1 + track.confirm_period;
             let decision_end = first + track.decision_period;
             let restart = decision_end - 1;
             let confirmed = restart + track.confirm_period;
@@ -104,17 +107,25 @@ fn treasury_tracks_restarted_confirmation_enacts_after_the_decision_period() {
             block(first, &|| {
                 let deciding = ongoing().deciding.unwrap();
                 assert_eq!(deciding.since, first);
-                assert_eq!(deciding.confirming, Some(first_deadline));
-                vote(false);
+                assert_eq!(deciding.confirming, None);
+                vote(above_threshold);
             });
             block(first + 1, &|| {
+                let deciding = ongoing().deciding.unwrap();
+                assert_eq!(deciding.confirming, Some(first_deadline));
+                vote(below_floor);
+            });
+            block(first + 2, &|| {
                 assert_eq!(ongoing().deciding.unwrap().confirming, None);
             });
             block(first_deadline, &|| {
                 assert_eq!(ongoing().deciding.unwrap().confirming, None);
                 assert!(!Spends::<Runtime>::contains_key(0));
             });
-            block(restart - 1, &|| vote(true));
+            block(restart - 1, &|| {
+                assert_eq!(ongoing().deciding.unwrap().confirming, None);
+                vote(above_threshold);
+            });
             block(restart, &|| {
                 assert_eq!(ongoing().deciding.unwrap().confirming, Some(confirmed));
             });
@@ -155,9 +166,9 @@ fn treasury_tracks_restarted_confirmation_enacts_after_the_decision_period() {
 }
 
 #[test]
-fn treasury_tracks_scheduler_refills_a_full_root_track_on_the_next_block() {
+fn treasury_tracks_scheduler_refills_a_full_treasurer_track_on_the_next_block() {
     let voter = AccountKeyring::Alice.to_account_id();
-    let proposal_origin = RuntimeOrigin::root().into_caller();
+    let proposal_origin = RuntimeOrigin::from(CustomOrigin::Treasurer).into_caller();
     let track_id = TracksInfo::track_for(&proposal_origin).unwrap();
     let track = TracksInfo::info(track_id).unwrap();
     ExtBuilder::default()
