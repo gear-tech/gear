@@ -152,7 +152,15 @@ jobs:
         uses: ./.github/actions/disable-workspace-hack
 
       - name: "Build: Gear node"
-        run: ./scripts/gear.sh build node --release --locked
+        run: |
+          if [[ "${{ matrix.targets.name }}" == "linux-x86_64" ]]; then
+            export GSDK_METADATA_OUTPUT="$RUNNER_TEMP/vara_runtime.scale"
+          fi
+          ./scripts/gear.sh build node --release --locked
+
+      - name: "Check: GSDK metadata matches dev runtime Wasm"
+        if: matrix.targets.name == 'linux-x86_64'
+        run: cmp "$RUNNER_TEMP/vara_runtime.scale" vara/sdk/gsdk/vara_runtime.scale
 
       - name: "Build: Prepare artifact"
         run: |

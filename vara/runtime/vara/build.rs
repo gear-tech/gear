@@ -50,10 +50,21 @@ fn regenerate_gsdk_scale() {
         "vara_runtime_prod.scale"
     };
 
-    let out_path = PathBuf::from(env::var_os("GEAR_WORKSPACE_DIR").unwrap())
-        .join("vara/sdk/gsdk")
-        .join(METADATA_FILENAME);
+    if env::var("SKIP_WASM_BUILD").is_ok() || env::var("SKIP_VARA_RUNTIME_WASM_BUILD").is_ok() {
+        return;
+    }
 
+    let out_path = match env::var_os("GSDK_METADATA_OUTPUT") {
+        Some(path) => PathBuf::from(path),
+        None if env::var_os("GENERATE_GSDK_METADATA").is_some() => {
+            PathBuf::from(env::var_os("GEAR_WORKSPACE_DIR").unwrap())
+                .join("vara/sdk/gsdk")
+                .join(METADATA_FILENAME)
+        }
+        None => return,
+    };
+
+    // 1. Get the wasm binary of `RUNTIME_WASM`.
     let runtime_wasm_path = PathBuf::from(env::var("OUT_DIR").unwrap())
         .ancestors()
         .find(|dir| {
@@ -65,15 +76,6 @@ fn regenerate_gsdk_scale() {
         .unwrap()
         .join("wbuild/vara-runtime/vara_runtime.wasm");
 
-    if env::var("SKIP_WASM_BUILD").is_ok() || env::var("SKIP_VARA_RUNTIME_WASM_BUILD").is_ok() {
-        return;
-    }
-
-    if env::var("GENERATE_GSDK_METADATA").is_err() {
-        return;
-    }
-
-    // 1. Get the wasm binary of `RUNTIME_WASM`.
     let code = fs::read(runtime_wasm_path).expect("Failed to read runtime wasm");
 
     let heap_pages =
@@ -138,6 +140,8 @@ fn main() {
     #[cfg(all(feature = "std", not(fuzz)))]
     {
         skip_build_on_intellij_sync();
+        println!("cargo:rerun-if-env-changed=GSDK_METADATA_OUTPUT");
+        println!("cargo:rerun-if-env-changed=GENERATE_GSDK_METADATA");
         build_runtime();
         regenerate_gsdk_scale();
     }
