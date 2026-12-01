@@ -246,7 +246,10 @@ jobs:
       #     SKIP_WASM_BUILD: 1
 
   workspace:
-    needs: [dynamic-matrix, gear-cli]
+    needs: dynamic-matrix
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -296,6 +299,22 @@ jobs:
         with:
           name: examples-${{ matrix.profiles.name }}-wasm32-gear
           path: target/wasm32-gear/${{ matrix.profiles.name }}
+
+      # Only the tests need the release node. Keep Cargo's build outputs on this runner.
+      - name: "Wait for Linux release node"
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while true; do
+            result=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | select(.name | endswith("/ gear-cli (linux-x86_64)")) | .conclusion // "pending"')
+            case "$result" in
+              success) break ;;
+              pending|"") sleep 30 ;;
+              *) echo "::error::Linux release node finished with: $result"; exit 1 ;;
+            esac
+          done
 
       - name: "ACTIONS: Download node and runtime"
         uses: actions/download-artifact@v8
@@ -408,7 +427,7 @@ jobs:
   fuzzer:
     if: false # temporarily disabled until we fix it
     runs-on: ubuntu-24.04
-    needs: workspace
+    needs: [workspace, gear-cli]
     env:
       RUSTFLAGS: "--cfg fuzz"
     steps:
@@ -470,7 +489,7 @@ jobs:
 
   production:
     runs-on: ubuntu-24.04
-    needs: [dynamic-matrix, workspace]
+    needs: [dynamic-matrix, workspace, gear-cli]
     if: ${{ inputs.production && contains(fromJSON(needs.dynamic-matrix.outputs.profiles).*.name, 'release') }}
     steps:
       - name: "ACTIONS: Checkout"
@@ -601,7 +620,7 @@ jobs:
           tags: ghcr.io/gear-tech/vara.eth:${{ github.sha }}
 
   unix:
-    needs: [dynamic-matrix, workspace]
+    needs: [dynamic-matrix, workspace, gear-cli]
     # Optional macOS and Linux ARM targets can leave this matrix empty.
     if: ${{ needs.dynamic-matrix.outputs.unix-targets != '[]' }}
     uses: ./.github/workflows/build-unix.yml
@@ -611,7 +630,7 @@ jobs:
       targets: ${{ needs.dynamic-matrix.outputs.unix-targets }}
 
   windows:
-    needs: [dynamic-matrix, workspace]
+    needs: [dynamic-matrix, workspace, gear-cli]
     if: ${{ inputs.windows }}
     uses: ./.github/workflows/build-windows.yml
     secrets: inherit
