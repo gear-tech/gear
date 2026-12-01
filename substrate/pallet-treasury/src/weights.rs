@@ -65,6 +65,7 @@ pub trait WeightInfo {
 	fn void_spend() -> Weight;
 	fn activate_settlement_policy() -> Weight;
 	fn spend_from_reserve() -> Weight;
+	fn increase_reserve() -> Weight;
 }
 
 // FRAME's existing MaxEncodedLen proof charges for a u128 singleton, a System
@@ -147,6 +148,11 @@ fn reserve_spend_adjustment(db: RuntimeDbWeight) -> Weight {
 	// In addition to the charged spend path: update the reserve and emit the
 	// extra event. The spend charge already includes the reserve read/proof.
 	charge(db, REMOVE_APPROVAL_REF_TIME, 0, 0, 1)
+}
+
+fn increase_reserve_weight(db: RuntimeDbWeight) -> Weight {
+	// Cover both markers, pot liquidity, the storage layer, and System event bookkeeping.
+	charge(db, HOOK_REF_TIME, 990 + ACCOUNT_PROOF + 3 * BALANCE_PROOF, 10, 5)
 }
 
 /// Weights for `pallet_treasury` using the Substrate node and recommended hardware.
@@ -275,6 +281,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn spend_from_reserve() -> Weight {
 		Self::spend().saturating_add(reserve_spend_adjustment(T::DbWeight::get()))
 	}
+	fn increase_reserve() -> Weight {
+		increase_reserve_weight(T::DbWeight::get())
+	}
 }
 
 // For backwards compatibility and tests.
@@ -401,5 +410,8 @@ impl WeightInfo for () {
 	}
 	fn spend_from_reserve() -> Weight {
 		Self::spend().saturating_add(reserve_spend_adjustment(RocksDbWeight::get()))
+	}
+	fn increase_reserve() -> Weight {
+		increase_reserve_weight(RocksDbWeight::get())
 	}
 }

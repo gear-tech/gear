@@ -39,6 +39,8 @@ General spending/proposal protocol:
   native spends and sets the protected reserve.
 - `spend_from_reserve` - Root commits an exact amount from the reserve to a
   beneficiary. The beneficiary is paid through the usual `payout` call.
+- `increase_reserve` - After activation, Root may add uncommitted transferable
+  funds to the reserve. This moves no funds and leaves unpaid commitments unchanged.
 
 Vara starts tracking unpaid native spends once all pre-upgrade `Spends` entries
 have been cleared. During the pilot, `spend` does not require liquid backing.

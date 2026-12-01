@@ -769,6 +769,13 @@ fn treasury_settlement_reserve_is_root_only_and_spends_settle_once() {
         );
         assert_ok!(Treasury::activate_settlement_policy(root(), AMOUNT));
         assert_noop!(
+            dispatch(
+                RuntimeCall::Treasury(TreasuryCall::increase_reserve { amount: 1 }),
+                treasurer(),
+            ),
+            DispatchError::BadOrigin,
+        );
+        assert_noop!(
             Treasury::activate_settlement_policy(root(), AMOUNT),
             TreasuryError::<Runtime>::SettlementPolicyAlreadyActive,
         );
@@ -916,6 +923,69 @@ fn treasury_settlement_legacy_awards_only_spend_uncommitted_surplus() {
         Treasury::on_initialize(2 * period);
         assert!(Treasury::approvals().is_empty());
         assert_eq!(Balances::free_balance(beneficiary()), AMOUNT + 1);
+        assert_eq!(Treasury::pot(), 2 * AMOUNT);
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
+    });
+}
+
+#[test]
+fn treasury_settlement_bounties_only_spend_uncommitted_surplus() {
+    ext().execute_with(|| {
+        let bounty_value = BountyValueMinimum::get();
+        let bounty_account = Bounties::bounty_account_id(0);
+        let proposer = AccountKeyring::Alice.to_account_id();
+        let funded =
+            RuntimeEvent::Bounties(pallet_bounties::Event::BountyBecameActive { index: 0 });
+        let surplus = bounty_value - 1;
+        fund_treasury(2 * AMOUNT + surplus);
+        assert_ok!(Treasury::activate_settlement_policy(
+            RuntimeOrigin::root(),
+            AMOUNT
+        ));
+        assert_ok!(dispatch(spend(AMOUNT, None), spender()));
+        propose_bounty();
+        assert_ok!(dispatch(
+            RuntimeCall::Bounties(BountyCall::approve_bounty { bounty_id: 0 }),
+            RuntimeOrigin::root(),
+        ));
+
+        let period = SpendPeriod::get();
+        System::set_block_number(period);
+        Treasury::on_initialize(period);
+        System::assert_has_event(RuntimeEvent::Treasury(TreasuryEvent::Spending {
+            budget_remaining: surplus,
+        }));
+        assert!(!System::events().iter().any(|record| record.event == funded));
+        assert_eq!(BountyApprovals::<Runtime>::get().as_slice(), &[0]);
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Approved,
+        );
+        assert_eq!(
+            Balances::reserved_balance(&proposer),
+            BountyDepositBase::get()
+        );
+        assert_eq!(Balances::free_balance(&bounty_account), 0);
+        assert_eq!(Treasury::pot(), 2 * AMOUNT + surplus);
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
+
+        fund_treasury(1);
+        System::set_block_number(2 * period);
+        Treasury::on_initialize(2 * period);
+        System::assert_has_event(funded);
+        assert!(BountyApprovals::<Runtime>::get().is_empty());
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Funded,
+        );
+        assert_eq!(Balances::reserved_balance(&proposer), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
         assert_eq!(Treasury::pot(), 2 * AMOUNT);
         assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
         assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));

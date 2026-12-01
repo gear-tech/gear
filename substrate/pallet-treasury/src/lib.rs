@@ -462,6 +462,11 @@ pub mod pallet {
             amount: BalanceOf<T, I>,
             remaining_reserve: BalanceOf<T, I>,
         },
+        /// Root assigned additional uncommitted treasury liquidity to the protected reserve.
+        ReserveIncreased {
+            amount: BalanceOf<T, I>,
+            reserve: BalanceOf<T, I>,
+        },
     }
 
     /// Error for the treasury pallet.
@@ -500,7 +505,7 @@ pub mod pallet {
         InsufficientLiquidity,
         /// The requested reserve spend exceeds the remaining reserve.
         InsufficientReserve,
-        /// The unpaid commitments or their sum with the reserve would overflow.
+        /// Commitments, the reserve, or their sum would overflow.
         CommitmentOverflow,
         /// An unpaid commitment exceeds the tracked total, or the total is missing.
         CommitmentUnderflow,
@@ -510,7 +515,7 @@ pub mod pallet {
         ZeroCommitment,
         /// The spend index cannot be incremented.
         SpendIndexExhausted,
-        /// A protected reserve must be nonzero at activation.
+        /// Both the initial reserve and a reserve increase must be nonzero.
         ZeroReserve,
     }
 
@@ -1010,6 +1015,28 @@ pub mod pallet {
                 amount,
                 remaining_reserve,
             });
+            Ok(())
+        }
+
+        /// Protect additional uncommitted liquidity after activation. Only Root may do this.
+        #[pallet::call_index(11)]
+        #[pallet::weight(T::WeightInfo::increase_reserve())]
+        pub fn increase_reserve(
+            origin: OriginFor<T>,
+            #[pallet::compact] amount: BalanceOf<T, I>,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let reserve = SettlementReserve::<T, I>::get()
+                .ok_or(Error::<T, I>::SettlementPolicyUnavailable)?;
+            ensure!(!amount.is_zero(), Error::<T, I>::ZeroReserve);
+            let reserve = reserve
+                .checked_add(&amount)
+                .ok_or(Error::<T, I>::CommitmentOverflow)?;
+            let outstanding =
+                OutstandingCommitments::<T, I>::get().ok_or(Error::<T, I>::CommitmentUnderflow)?;
+            Self::liquidity_surplus(outstanding, reserve)?;
+            SettlementReserve::<T, I>::put(reserve);
+            Self::deposit_event(Event::ReserveIncreased { amount, reserve });
             Ok(())
         }
     }

@@ -262,6 +262,21 @@ mod benchmarks {
         Ok(())
     }
 
+    #[benchmark]
+    fn increase_reserve() -> Result<(), BenchmarkError> {
+        // The fixture leaves an equal nonzero reserve and outstanding commitment.
+        let amount = queue_reserve_spend::<T, I>()?;
+        let reserve = amount.saturating_add(amount);
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, amount);
+
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(amount));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
+        assert_last_event::<T, I>(Event::ReserveIncreased { amount, reserve }.into());
+        Ok(())
+    }
+
     /// This benchmark is short-circuited if `SpendOrigin` cannot provide
     /// a successful origin, in which case `spend` is un-callable and can use weight=0.
     #[benchmark]

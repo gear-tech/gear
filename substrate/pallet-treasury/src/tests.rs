@@ -1167,6 +1167,49 @@ fn pending_legacy_native_spend_drains_without_commitment_accounting() {
 }
 
 #[test]
+fn root_can_replenish_a_voided_reserve_spend_only_from_surplus() {
+    ExtBuilder::default().build().execute_with(|| {
+        enable_native_settlement();
+        let root = RuntimeOrigin::root();
+        let treasury = Treasury::account_id();
+        drop(Balances::make_free_balance_be(&treasury, 31));
+        let increase = |amount| Treasury::increase_reserve(root.clone(), amount);
+        assert_noop!(increase(1), Error::<Test>::SettlementPolicyUnavailable);
+        assert_ok!(Treasury::activate_settlement_policy(root.clone(), 20));
+        assert_ok!(Treasury::spend(
+            root.clone(),
+            Box::new(NATIVE_ASSET),
+            10,
+            Box::new(6),
+            None
+        ));
+        assert_ok!(Treasury::spend_from_reserve(
+            root.clone(),
+            6,
+            Box::new(6),
+            None
+        ));
+        assert_noop!(increase(1), Error::<Test>::InsufficientLiquidity);
+        assert_ok!(Treasury::void_spend(root.clone(), 1));
+        assert_eq!(SettlementReserve::<Test>::get(), Some(14));
+        assert_noop!(increase(0), Error::<Test>::ZeroReserve);
+        assert_noop!(increase(u64::MAX), Error::<Test>::CommitmentOverflow);
+        assert_noop!(increase(7), Error::<Test>::InsufficientLiquidity);
+        assert_ok!(increase(6));
+        System::assert_last_event(
+            Event::<Test>::ReserveIncreased {
+                amount: 6,
+                reserve: 20,
+            }
+            .into(),
+        );
+        assert_eq!(SettlementReserve::<Test>::get(), Some(20));
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(10));
+        assert_eq!(Balances::free_balance(treasury), 31);
+    });
+}
+
+#[test]
 fn reserve_conversion_preserves_coverage_and_releases_commitments_once() {
     ExtBuilder::default().build().execute_with(|| {
         enable_native_settlement();
