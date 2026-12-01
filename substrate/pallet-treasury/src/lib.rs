@@ -119,6 +119,7 @@ type BeneficiaryLookupOf<T, I> = <<T as Config<I>>::BeneficiaryLookup as StaticL
 type CommitmentBeforeAndAfter<T, I> = (BalanceOf<T, I>, BalanceOf<T, I>);
 
 /// The balance available for legacy treasury settlement (`TRANSFER`, `KeepAlive`).
+/// `deposit_creating` must credit the full award or leave the beneficiary unchanged.
 pub trait LegacySpendableCurrency<AccountId>: Currency<AccountId> {
     fn legacy_spendable_balance(who: &AccountId) -> Self::Balance;
 }
@@ -520,7 +521,8 @@ pub mod pallet {
         fn on_initialize(n: frame_system::pallet_prelude::BlockNumberFor<T>) -> Weight {
             let pot = Self::pot();
             let deactivated = Deactivated::<T, I>::get();
-            if pot != deactivated {
+            let pot_changed = pot != deactivated;
+            if pot_changed {
                 T::Currency::reactivate(deactivated);
                 T::Currency::deactivate(pot);
                 Deactivated::<T, I>::put(pot);
@@ -530,11 +532,11 @@ pub mod pallet {
                 });
             }
 
-            // Check to see if we should spend some funds!
+            // The spend-period weights already cover the inactive issuance update.
             if (n % T::SpendPeriod::get()).is_zero() {
                 Self::spend_funds()
             } else {
-                Weight::zero()
+                weights::non_spend_hook_weight(T::DbWeight::get(), pot_changed)
             }
         }
 
@@ -1182,15 +1184,18 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
                 // Should always be true, but shouldn't panic if false or we're screwed.
                 if let Some(p) = Proposals::<T, I>::get(index) {
                     if p.value <= budget_remaining {
+                        let credit = T::Currency::deposit_creating(&p.beneficiary, p.value);
+                        if credit.peek() != p.value {
+                            missed_any = true;
+                            return true;
+                        }
+                        imbalance.subsume(credit);
                         budget_remaining -= p.value;
                         Proposals::<T, I>::remove(index);
 
                         // return their deposit.
                         let err_amount = T::Currency::unreserve(&p.proposer, p.bond);
                         debug_assert!(err_amount.is_zero());
-
-                        // provide the allocation.
-                        imbalance.subsume(T::Currency::deposit_creating(&p.beneficiary, p.value));
 
                         Self::deposit_event(Event::Awarded {
                             proposal_index: index,

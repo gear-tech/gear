@@ -218,12 +218,14 @@ mod benchmarks {
         let _ = T::Currency::make_free_balance_be(&pot, free);
         let now = T::SpendPeriod::get();
         frame_system::Pallet::<T>::set_block_number(now);
+        let weight;
 
         #[block]
         {
-            Treasury::<T, I>::on_initialize(now);
+            weight = Treasury::<T, I>::on_initialize(now);
         }
 
+        assert_eq!(weight, T::WeightInfo::on_initialize_settlement_blocked());
         assert_eq!(T::Currency::free_balance(&pot), free);
         assert_eq!(Deactivated::<T, I>::get(), amount);
         assert_eq!(Approvals::<T, I>::get().len(), n as usize);

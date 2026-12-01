@@ -516,6 +516,38 @@ fn staking_lock_limits_legacy_treasury_settlement_to_spendable_funds() {
 }
 
 #[test]
+fn unpaid_local_award_stays_queued_while_a_later_award_creates_the_account() {
+    ext().execute_with(|| {
+        let who = beneficiary();
+        fund_treasury(EXISTENTIAL_DEPOSIT + 1);
+        for amount in [1, EXISTENTIAL_DEPOSIT] {
+            assert_ok!(Treasury::spend_local(spender(), amount, who.clone().into()));
+        }
+
+        let period = SpendPeriod::get();
+        System::set_block_number(period);
+        Treasury::on_initialize(period);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert_eq!(Balances::free_balance(&who), EXISTENTIAL_DEPOSIT);
+        let award = RuntimeEvent::Treasury(TreasuryEvent::Awarded {
+            proposal_index: 0,
+            award: 1,
+            account: who.clone(),
+        });
+        assert!(!System::events().iter().any(|record| record.event == award));
+
+        System::set_block_number(2 * period);
+        Treasury::on_initialize(2 * period);
+        System::assert_has_event(award);
+        assert!(Treasury::approvals().is_empty());
+        assert!(Treasury::proposals(0).is_none());
+        assert_eq!(Balances::free_balance(&who), EXISTENTIAL_DEPOSIT + 1);
+        assert_eq!(Treasury::pot(), 0);
+    });
+}
+
+#[test]
 fn modern_spends_share_the_origin_cap_with_partial_or_atomic_batch_semantics() {
     ext().execute_with(|| {
         let calls = || {

@@ -17,8 +17,6 @@ and use the funds to pay developers.
 - **Proposal:** A suggestion to allocate funds from the pot to a beneficiary.
 - **Beneficiary:** An account who will receive the funds from a proposal if the proposal is
   approved.
-- **Deposit:** Funds that a proposer must lock when making a proposal. The deposit will be returned
-  or slashed if the proposal is approved or rejected respectively.
 - **Pot:** Unspent funds accumulated by the treasury pallet.
 
 ## Interface
@@ -42,12 +40,16 @@ General spending/proposal protocol:
 - `spend_from_reserve` - Root commits an exact amount from the reserve to a
   beneficiary. The beneficiary is paid through the usual `payout` call.
 
-Vara tracks unpaid native spends during the pilot without requiring liquid
-backing. After activation, an ordinary approval or payout must leave enough
-transferable balance to cover all remaining commitments and the reserve.
-Periodic awards and bounties can use only the surplus. Voiding or letting a
-reserve-funded spend expire releases the commitment but does not refill the reserve.
+Vara starts tracking unpaid native spends once all pre-upgrade `Spends` entries
+have been cleared. During the pilot, `spend` does not require liquid backing.
+After activation, `spend` and `payout` must leave enough transferable balance
+to cover all remaining commitments and the reserve. Legacy `spend_local`
+approvals can still queue without backing; periodic awards and bounties use
+only the surplus at settlement.
 
+Expiry alone does not release a commitment. For an unpaid, reserve-funded
+spend, an authorized `void_spend` or a signed `check_status` after the expiry
+block releases the commitment without refilling the reserve.
 
 ## Release
 

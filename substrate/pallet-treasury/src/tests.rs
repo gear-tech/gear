@@ -399,7 +399,20 @@ fn accepted_spend_proposal_ignored_outside_spend_period() {
 
         assert_ok!(Treasury::spend_local(RuntimeOrigin::signed(14), 100, 3));
 
-        <Treasury as OnInitialize<u64>>::on_initialize(1);
+        let changed = <Treasury as OnInitialize<u64>>::on_initialize(1);
+        assert_eq!(Deactivated::<Test>::get(), 100);
+        System::assert_last_event(
+            Event::<Test>::UpdatedInactive {
+                reactivated: 0,
+                deactivated: 100,
+            }
+            .into(),
+        );
+
+        System::set_block_number(3);
+        let unchanged = <Treasury as OnInitialize<u64>>::on_initialize(3);
+        assert!(unchanged.all_gt(Weight::zero()));
+        assert!(changed.all_gt(unchanged));
         assert_eq!(Balances::free_balance(3), 0);
         assert_eq!(Treasury::pot(), 100);
     });
@@ -432,7 +445,8 @@ fn accepted_spend_proposal_enacted_on_spend_period() {
 
         assert_ok!(Treasury::spend_local(RuntimeOrigin::signed(14), 100, 3));
 
-        <Treasury as OnInitialize<u64>>::on_initialize(2);
+        let weight = <Treasury as OnInitialize<u64>>::on_initialize(2);
+        assert_eq!(weight, <() as WeightInfo>::on_initialize_proposals(1));
         assert_eq!(Balances::free_balance(3), 100);
         assert_eq!(Treasury::pot(), 0);
     });
@@ -1095,9 +1109,12 @@ fn legacy_claims_drain_before_native_accounting_begins() {
 
         let id = get_payment_id(0).unwrap();
         set_status(id, PaymentStatus::Failure);
+        unpay(6, 1, 1);
         assert_ok!(Treasury::check_status(signed.clone(), 0));
         assert_ok!(Treasury::payout(signed.clone(), 0));
+        set_status(get_payment_id(0).unwrap(), PaymentStatus::Success);
         assert_ok!(Treasury::check_status(signed, 0));
+        assert_eq!(paid(6, 1), 1);
 
         assert_ok!(approve_native());
         assert_eq!(OutstandingCommitments::<Test>::get(), Some(2));
@@ -1111,6 +1128,41 @@ fn legacy_claims_drain_before_native_accounting_begins() {
         assert_ok!(Treasury::void_spend(root.clone(), 1));
         assert_eq!(OutstandingCommitments::<Test>::get(), Some(0));
         assert_ok!(Treasury::activate_settlement_policy(root, 1));
+    });
+}
+
+#[test]
+fn pending_legacy_native_spend_drains_without_commitment_accounting() {
+    ExtBuilder::default().build().execute_with(|| {
+        let root = RuntimeOrigin::root();
+        let signed = RuntimeOrigin::signed(1);
+        drop(Balances::make_free_balance_be(&Treasury::account_id(), 101));
+        let approve_native =
+            || Treasury::spend(root.clone(), Box::new(NATIVE_ASSET), 1, Box::new(6), None);
+        assert_ok!(approve_native());
+        enable_native_settlement();
+
+        assert_noop!(approve_native(), Error::<Test>::LegacySpendsOutstanding);
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 1),
+            Error::<Test>::LegacySpendsOutstanding
+        );
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+
+        assert_ok!(Treasury::payout(signed.clone(), 0));
+        assert_noop!(
+            Treasury::payout(signed.clone(), 0),
+            Error::<Test>::AlreadyAttempted
+        );
+        assert_eq!(Balances::free_balance(6), 1);
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        assert_noop!(approve_native(), Error::<Test>::LegacySpendsOutstanding);
+
+        assert_ok!(Treasury::check_status(signed, 0));
+        assert!(!Spends::<Test>::contains_key(0));
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        assert_ok!(approve_native());
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(1));
     });
 }
 

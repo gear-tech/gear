@@ -85,6 +85,19 @@ fn charge(db: RuntimeDbWeight, ref_time: u64, proof: u64, reads: u64, writes: u6
 	Weight::from_parts(ref_time, proof).saturating_add(db.reads_writes(reads, writes))
 }
 
+pub(crate) fn non_spend_hook_weight(db: RuntimeDbWeight, pot_changed: bool) -> Weight {
+	// Include FRAME's shared trie overhead since this is not added to generated weight.
+	let pot_proof = 990 + ACCOUNT_PROOF + BALANCE_PROOF;
+	if pot_changed {
+		// Pot account, Deactivated, two inactive issuance mutations, total issuance,
+		// and System event bookkeeping (whose keys are already set/reset by block initialization).
+		charge(db, HOOK_REF_TIME, pot_proof + 2 * BALANCE_PROOF, 9, 5)
+	} else {
+		// Only the pot account and Deactivated are read.
+		charge(db, REMOVE_APPROVAL_REF_TIME, pot_proof, 2, 0)
+	}
+}
+
 fn hook_adjustment(db: RuntimeDbWeight, p: u32) -> Weight {
 	// Reserve read, treasury account, inactive and total issuance (not all
 	// included by the legacy benchmark whitelist), and the storage layer key.
