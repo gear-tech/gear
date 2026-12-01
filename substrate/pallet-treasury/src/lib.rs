@@ -1154,8 +1154,8 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
     /// Spend some money and return the weight used, even if settlement fails.
     pub fn spend_funds() -> Weight {
         let mut total_weight = Weight::zero();
-        if let Err(error) = with_storage_layer(|| Self::spend_funds_inner(&mut total_weight)) {
-            print(error);
+        if with_storage_layer(|| Self::spend_funds_inner(&mut total_weight)).is_err() {
+            print("Treasury settlement rolled back");
         }
         total_weight
     }
