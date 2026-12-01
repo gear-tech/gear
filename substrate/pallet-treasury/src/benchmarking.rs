@@ -25,70 +25,41 @@ use frame_benchmarking::{
     v1::{account, BenchmarkError},
     v2::*,
 };
-use frame_support::{
-    assert_err, assert_ok, ensure,
-    traits::{
-        tokens::{ConversionFromAssetBalance, PaymentStatus},
-        EnsureOrigin, OnInitialize,
-    },
-};
+use frame_support::traits::{EnsureOrigin, OnInitialize};
 use frame_system::RawOrigin;
 use sp_core::crypto::FromEntropy;
 
-/// Trait describing factory functions for dispatchables' parameters.
-pub trait ArgumentsFactory<AssetKind, Beneficiary> {
-    /// Factory function for an asset kind.
-    fn create_asset_kind(seed: u32) -> AssetKind;
-    /// Factory function for a beneficiary.
-    fn create_beneficiary(seed: [u8; 32]) -> Beneficiary;
-}
-
-/// Implementation that expects the parameters implement the [`FromEntropy`] trait.
-impl<AssetKind, Beneficiary> ArgumentsFactory<AssetKind, Beneficiary> for ()
-where
-    AssetKind: FromEntropy,
-    Beneficiary: FromEntropy,
-{
-    fn create_asset_kind(seed: u32) -> AssetKind {
-        AssetKind::from_entropy(&mut seed.encode().as_slice()).unwrap()
-    }
-    fn create_beneficiary(seed: [u8; 32]) -> Beneficiary {
-        Beneficiary::from_entropy(&mut seed.as_slice()).unwrap()
-    }
-}
-
 const SEED: u32 = 0;
 
-// Create the pre-requisite information needed to create a treasury `spend_local`.
-fn setup_proposal<T: Config<I>, I: 'static>(
-    u: u32,
-) -> (T::AccountId, BalanceOf<T, I>, AccountIdLookupOf<T>) {
-    let caller = account("caller", u, SEED);
-    let value: BalanceOf<T, I> = T::Currency::minimum_balance() * 100u32.into();
-    let _ = T::Currency::make_free_balance_be(&caller, value);
-    let beneficiary = account("beneficiary", u, SEED);
-    let beneficiary_lookup = T::Lookup::unlookup(beneficiary);
-    (caller, value, beneficiary_lookup)
+fn proposal_amount<T: Config<I>, I: 'static>() -> BalanceOf<T, I> {
+    T::Currency::minimum_balance().saturating_mul(100u32.into())
 }
 
-// Create proposals that are approved for use in `on_initialize`.
-fn create_approved_proposals<T: Config<I>, I: 'static>(n: u32) -> Result<(), &'static str> {
-    let spender = T::SpendOrigin::try_successful_origin();
-
-    for i in 0..n {
-        let (_, value, lookup) = setup_proposal::<T, I>(i);
-
-        if let Ok(origin) = &spender {
-            Treasury::<T, I>::spend_local(origin.clone(), value, lookup)?;
-        }
-    }
-
-    if spender.is_ok() {
-        ensure!(
-            Approvals::<T, I>::get().len() == n as usize,
-            "Not all approved"
+fn create_approved_proposals<T: Config<I>, I: 'static>(n: u32) -> Result<(), BenchmarkError> {
+    let mut approvals = BoundedVec::<ProposalIndex, T::MaxApprovals>::default();
+    for index in 0..n {
+        // Previously queued proposals can have distinct beneficiaries and nonzero bonds.
+        let proposer = account("proposer", index, SEED);
+        let beneficiary = account("beneficiary", index, SEED);
+        let value = proposal_amount::<T, I>();
+        let bond = T::Currency::minimum_balance();
+        let _ = T::Currency::make_free_balance_be(&proposer, value);
+        T::Currency::reserve(&proposer, bond)?;
+        Proposals::<T, I>::insert(
+            index,
+            Proposal {
+                proposer,
+                value,
+                beneficiary,
+                bond,
+            },
         );
+        approvals
+            .try_push(index)
+            .map_err(|_| "Too many approvals")?;
     }
+    ProposalCount::<T, I>::put(n);
+    Approvals::<T, I>::put(approvals);
     Ok(())
 }
 
@@ -102,21 +73,42 @@ fn assert_last_event<T: Config<I>, I: 'static>(generic_event: <T as Config<I>>::
     frame_system::Pallet::<T>::assert_last_event(generic_event.into());
 }
 
-type SpendArguments<T, I> = (
-    <T as Config<I>>::AssetKind,
-    AssetBalanceOf<T, I>,
-    <T as Config<I>>::Beneficiary,
-    BeneficiaryLookupOf<T, I>,
-);
-
-fn create_spend_arguments<T: Config<I>, I: 'static>(seed: u32) -> SpendArguments<T, I> {
-    let asset_kind = T::BenchmarkHelper::create_asset_kind(seed);
-    let beneficiary = T::BenchmarkHelper::create_beneficiary([seed.try_into().unwrap(); 32]);
-    let beneficiary_lookup = T::BeneficiaryLookup::unlookup(beneficiary.clone());
-    (asset_kind, 100u32.into(), beneficiary, beneficiary_lookup)
+fn prepare_activation<T: Config<I>, I: 'static>() -> BalanceOf<T, I> {
+    setup_pot_account::<T, I>();
+    T::SettlementPolicy::benchmark_prepare_activation();
+    proposal_amount::<T, I>().saturating_mul(2u32.into())
 }
 
-#[instance_benchmarks]
+fn activate_policy<T: Config<I>, I: 'static>() -> Result<BalanceOf<T, I>, BenchmarkError> {
+    let reserve = prepare_activation::<T, I>();
+    Treasury::<T, I>::activate_settlement_policy(RawOrigin::Root.into(), reserve)?;
+    Ok(reserve)
+}
+
+fn spend_beneficiary<T: Config<I>, I: 'static>() -> T::Beneficiary
+where
+    T::Beneficiary: FromEntropy,
+{
+    T::Beneficiary::from_entropy(&mut [42u8; 32].as_slice()).unwrap()
+}
+
+fn queue_reserve_spend<T: Config<I>, I: 'static>() -> Result<BalanceOf<T, I>, BenchmarkError>
+where
+    T::Beneficiary: FromEntropy,
+{
+    activate_policy::<T, I>()?;
+    let amount = proposal_amount::<T, I>();
+    let beneficiary = T::BeneficiaryLookup::unlookup(spend_beneficiary::<T, I>());
+    Treasury::<T, I>::spend_from_reserve(
+        RawOrigin::Root.into(),
+        amount,
+        Box::new(beneficiary),
+        None,
+    )?;
+    Ok(amount)
+}
+
+#[instance_benchmarks(where T::Beneficiary: FromEntropy)]
 mod benchmarks {
     use super::*;
 
@@ -124,17 +116,20 @@ mod benchmarks {
     /// a successful origin, in which case `spend` is un-callable and can use weight=0.
     #[benchmark]
     fn spend_local() -> Result<(), BenchmarkError> {
-        let (_, value, beneficiary_lookup) = setup_proposal::<T, _>(SEED);
         let origin =
             T::SpendOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
-        let beneficiary = T::Lookup::lookup(beneficiary_lookup.clone()).unwrap();
+        let index = T::MaxApprovals::get() - 1;
+        create_approved_proposals::<T, I>(index)?;
+        let value = proposal_amount::<T, I>();
+        let beneficiary: T::AccountId = account("local-beneficiary", index, SEED);
+        let beneficiary_lookup = T::Lookup::unlookup(beneficiary.clone());
 
         #[extrinsic_call]
         _(origin as T::RuntimeOrigin, value, beneficiary_lookup);
 
         assert_last_event::<T, I>(
             Event::SpendApproved {
-                proposal_index: 0,
+                proposal_index: index,
                 amount: value,
                 beneficiary,
             }
@@ -145,47 +140,123 @@ mod benchmarks {
 
     #[benchmark]
     fn remove_approval() -> Result<(), BenchmarkError> {
-        let (spend_exists, proposal_id) =
-            if let Ok(origin) = T::SpendOrigin::try_successful_origin() {
-                let (_, value, beneficiary_lookup) = setup_proposal::<T, _>(SEED);
-                Treasury::<T, _>::spend_local(origin, value, beneficiary_lookup)?;
-                let proposal_id = ProposalCount::<T, _>::get() - 1;
-
-                (true, proposal_id)
-            } else {
-                (false, 0)
-            };
-
-        let reject_origin =
+        let origin =
             T::RejectOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
+        let n = T::MaxApprovals::get();
+        create_approved_proposals::<T, I>(n)?;
 
-        #[block]
-        {
-            let res =
-                Treasury::<T, _>::remove_approval(reject_origin as T::RuntimeOrigin, proposal_id);
+        #[extrinsic_call]
+        _(origin as T::RuntimeOrigin, n - 1);
 
-            if spend_exists {
-                assert_ok!(res);
-            } else {
-                assert_err!(res, Error::<T, _>::ProposalNotApproved);
-            }
-        }
+        assert_eq!(Approvals::<T, I>::get().len(), n as usize - 1);
 
         Ok(())
     }
 
     #[benchmark]
     fn on_initialize_proposals(
-        p: Linear<0, { T::MaxApprovals::get() - 1 }>,
+        p: Linear<0, { T::MaxApprovals::get() }>,
     ) -> Result<(), BenchmarkError> {
         setup_pot_account::<T, _>();
         create_approved_proposals::<T, _>(p)?;
+        let now = T::SpendPeriod::get();
+        frame_system::Pallet::<T>::set_block_number(now);
 
         #[block]
         {
-            Treasury::<T, _>::on_initialize(0u32.into());
+            Treasury::<T, I>::on_initialize(now);
         }
 
+        assert!(Approvals::<T, I>::get().is_empty());
+        if p != 0 {
+            let beneficiary = account("beneficiary", p - 1, SEED);
+            assert_eq!(
+                T::Currency::free_balance(&beneficiary),
+                proposal_amount::<T, I>(),
+            );
+        }
+        assert!(SettlementReserve::<T, I>::get().is_none());
+
+        Ok(())
+    }
+
+    #[benchmark]
+    fn on_initialize_settlement(
+        p: Linear<0, { T::MaxApprovals::get() }>,
+    ) -> Result<(), BenchmarkError> {
+        let amount = queue_reserve_spend::<T, I>()?;
+        create_approved_proposals::<T, I>(p)?;
+        let now = T::SpendPeriod::get();
+        frame_system::Pallet::<T>::set_block_number(now);
+
+        #[block]
+        {
+            Treasury::<T, I>::on_initialize(now);
+        }
+
+        assert!(Approvals::<T, I>::get().is_empty());
+        if p != 0 {
+            let beneficiary = account("beneficiary", p - 1, SEED);
+            assert_eq!(
+                T::Currency::free_balance(&beneficiary),
+                proposal_amount::<T, I>(),
+            );
+        }
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(amount));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(amount));
+        Ok(())
+    }
+
+    #[benchmark]
+    fn on_initialize_settlement_blocked() -> Result<(), BenchmarkError> {
+        let amount = queue_reserve_spend::<T, I>()?;
+        let n = T::MaxApprovals::get();
+        create_approved_proposals::<T, I>(n)?;
+        let pot = Treasury::<T, I>::account_id();
+        // Leave a positive pot to exercise inactive issuance updates as well as the shortfall.
+        let free = T::Currency::minimum_balance().saturating_add(amount);
+        let _ = T::Currency::make_free_balance_be(&pot, free);
+        let now = T::SpendPeriod::get();
+        frame_system::Pallet::<T>::set_block_number(now);
+
+        #[block]
+        {
+            Treasury::<T, I>::on_initialize(now);
+        }
+
+        assert_eq!(T::Currency::free_balance(&pot), free);
+        assert_eq!(Deactivated::<T, I>::get(), amount);
+        assert_eq!(Approvals::<T, I>::get().len(), n as usize);
+        assert!(Proposals::<T, I>::contains_key(n - 1));
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(amount));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(amount));
+        Ok(())
+    }
+
+    #[benchmark]
+    fn activate_settlement_policy() {
+        let reserve = prepare_activation::<T, I>();
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, reserve);
+
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(Zero::zero()));
+    }
+
+    #[benchmark]
+    fn spend_from_reserve() -> Result<(), BenchmarkError> {
+        let reserve = activate_policy::<T, I>()?;
+        let amount = proposal_amount::<T, I>();
+        let beneficiary = spend_beneficiary::<T, I>();
+        let lookup = T::BeneficiaryLookup::unlookup(beneficiary.clone());
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, amount, Box::new(lookup), None);
+
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(amount));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve - amount));
+        assert_eq!(Spends::<T, I>::get(0).unwrap().beneficiary, beneficiary);
         Ok(())
     }
 
@@ -195,9 +266,12 @@ mod benchmarks {
     fn spend() -> Result<(), BenchmarkError> {
         let origin =
             T::SpendOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
-        let (asset_kind, amount, beneficiary, beneficiary_lookup) =
-            create_spend_arguments::<T, _>(SEED);
-        T::BalanceConverter::ensure_successful(asset_kind.clone());
+        let reserve = activate_policy::<T, I>()?;
+        let native_amount = proposal_amount::<T, I>();
+        let (asset_kind, amount) =
+            T::SettlementPolicy::native_to_asset(native_amount).ok_or("Missing native asset")?;
+        let beneficiary = spend_beneficiary::<T, I>();
+        let beneficiary_lookup = T::BeneficiaryLookup::unlookup(beneficiary.clone());
 
         #[extrinsic_call]
         _(
@@ -221,148 +295,68 @@ mod benchmarks {
             }
             .into(),
         );
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(native_amount));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
         Ok(())
     }
 
     #[benchmark]
     fn payout() -> Result<(), BenchmarkError> {
-        let (asset_kind, amount, beneficiary, beneficiary_lookup) =
-            create_spend_arguments::<T, _>(SEED);
-        T::BalanceConverter::ensure_successful(asset_kind.clone());
-
-        let spend_exists = if let Ok(origin) = T::SpendOrigin::try_successful_origin() {
-            Treasury::<T, _>::spend(
-                origin,
-                Box::new(asset_kind.clone()),
-                amount,
-                Box::new(beneficiary_lookup),
-                None,
-            )?;
-
-            true
-        } else {
-            false
-        };
-
-        T::Paymaster::ensure_successful(&beneficiary, asset_kind, amount);
+        let reserve = queue_reserve_spend::<T, I>()?;
+        let pot = Treasury::<T, I>::account_id();
+        let free = T::Currency::free_balance(&pot);
         let caller: T::AccountId = account("caller", 0, SEED);
 
-        #[block]
-        {
-            let res = Treasury::<T, _>::payout(RawOrigin::Signed(caller.clone()).into(), 0u32);
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), 0u32);
 
-            if spend_exists {
-                assert_ok!(res);
-            } else {
-                assert_err!(res, crate::Error::<T, _>::InvalidIndex);
+        let id = match Spends::<T, I>::get(0).unwrap().status {
+            PaymentState::Attempted { id, .. } => id,
+            _ => panic!("No payout attempt made"),
+        };
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(Zero::zero()));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
+        assert_eq!(T::Currency::free_balance(&pot), free - reserve);
+        assert_last_event::<T, I>(
+            Event::Paid {
+                index: 0,
+                payment_id: id,
             }
-        }
-
-        if spend_exists {
-            let id = match Spends::<T, I>::get(0).unwrap().status {
-                PaymentState::Attempted { id, .. } => {
-                    assert_ne!(T::Paymaster::check_payment(id), PaymentStatus::Failure);
-                    id
-                }
-                _ => panic!("No payout attempt made"),
-            };
-            assert_last_event::<T, I>(
-                Event::Paid {
-                    index: 0,
-                    payment_id: id,
-                }
-                .into(),
-            );
-            assert!(Treasury::<T, _>::payout(RawOrigin::Signed(caller).into(), 0u32).is_err());
-        }
+            .into(),
+        );
 
         Ok(())
     }
 
     #[benchmark]
     fn check_status() -> Result<(), BenchmarkError> {
-        let (asset_kind, amount, beneficiary, beneficiary_lookup) =
-            create_spend_arguments::<T, _>(SEED);
-
-        T::BalanceConverter::ensure_successful(asset_kind.clone());
-        T::Paymaster::ensure_successful(&beneficiary, asset_kind.clone(), amount);
+        let reserve = queue_reserve_spend::<T, I>()?;
+        let expiry = Spends::<T, I>::get(0).unwrap().expire_at;
+        frame_system::Pallet::<T>::set_block_number(expiry.saturating_add(1u32.into()));
         let caller: T::AccountId = account("caller", 0, SEED);
 
-        let spend_exists = if let Ok(origin) = T::SpendOrigin::try_successful_origin() {
-            Treasury::<T, _>::spend(
-                origin,
-                Box::new(asset_kind),
-                amount,
-                Box::new(beneficiary_lookup),
-                None,
-            )?;
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), 0u32);
 
-            Treasury::<T, _>::payout(RawOrigin::Signed(caller.clone()).into(), 0u32)?;
-            match Spends::<T, I>::get(0).unwrap().status {
-                PaymentState::Attempted { id, .. } => {
-                    T::Paymaster::ensure_concluded(id);
-                }
-                _ => panic!("No payout attempt made"),
-            };
-
-            true
-        } else {
-            false
-        };
-
-        #[block]
-        {
-            let res =
-                Treasury::<T, _>::check_status(RawOrigin::Signed(caller.clone()).into(), 0u32);
-
-            if spend_exists {
-                assert_ok!(res);
-            } else {
-                assert_err!(res, crate::Error::<T, _>::InvalidIndex);
-            }
-        }
-
-        if let Some(s) = Spends::<T, I>::get(0) {
-            assert!(!matches!(s.status, PaymentState::Attempted { .. }));
-        }
+        assert!(Spends::<T, I>::get(0).is_none());
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(Zero::zero()));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
 
         Ok(())
     }
 
     #[benchmark]
     fn void_spend() -> Result<(), BenchmarkError> {
-        let (asset_kind, amount, _, beneficiary_lookup) = create_spend_arguments::<T, _>(SEED);
-        T::BalanceConverter::ensure_successful(asset_kind.clone());
-        let spend_exists = if let Ok(origin) = T::SpendOrigin::try_successful_origin() {
-            Treasury::<T, _>::spend(
-                origin,
-                Box::new(asset_kind.clone()),
-                amount,
-                Box::new(beneficiary_lookup),
-                None,
-            )?;
-            assert!(Spends::<T, I>::get(0).is_some());
-
-            true
-        } else {
-            false
-        };
-
         let origin =
             T::RejectOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
+        let reserve = queue_reserve_spend::<T, I>()?;
 
-        #[block]
-        {
-            let res = Treasury::<T, _>::void_spend(origin as T::RuntimeOrigin, 0u32);
-
-            if spend_exists {
-                assert_ok!(res);
-            } else {
-                assert_err!(res, crate::Error::<T, _>::InvalidIndex);
-            }
-        }
+        #[extrinsic_call]
+        _(origin as T::RuntimeOrigin, 0u32);
 
         assert!(Spends::<T, I>::get(0).is_none());
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(Zero::zero()));
+        assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
         Ok(())
     }
 

@@ -786,3 +786,127 @@ fn treasury_pool_operator_can_compound_and_direct_claims_follow_member_permissio
         assert_eq!(NominationPools::api_pending_rewards(treasury), Some(0));
     });
 }
+
+#[test]
+fn treasury_settlement_rejects_unsafe_proxies_and_direct_staking() {
+    with_accounts(|treasury, _, delegate, _| {
+        let activate = || Treasury::activate_settlement_policy(RuntimeOrigin::root(), BOND);
+        let incompatible = || pallet_treasury::Error::<Runtime>::SettlementPolicyUnavailable;
+        let treasury_origin = RuntimeOrigin::signed(treasury.clone());
+        for role in [ProxyType::Any, ProxyType::NonTransfer, ProxyType::Staking] {
+            register(&treasury, &delegate, role, 0);
+            assert_noop!(activate(), incompatible());
+            assert_ok!(Proxy::remove_proxy(
+                treasury_origin.clone(),
+                delegate.clone().into(),
+                role,
+                0,
+            ));
+        }
+        assert_ok!(Staking::bond(
+            treasury_origin,
+            BOND,
+            pallet_staking::RewardDestination::Staked,
+        ));
+        assert_noop!(activate(), incompatible());
+    });
+}
+
+#[test]
+fn treasury_settlement_keeps_pool_exit_but_blocks_announced_compounding() {
+    with_pool(|treasury, depositor, operator, delayed| {
+        let activate = || Treasury::activate_settlement_policy(RuntimeOrigin::root(), BOND);
+        let treasury_origin = RuntimeOrigin::signed(treasury.clone());
+        for permission in [
+            pools::ClaimPermission::PermissionlessCompound,
+            pools::ClaimPermission::PermissionlessAll,
+        ] {
+            assert_ok!(NominationPools::set_claim_permission(
+                treasury_origin.clone(),
+                permission
+            ));
+            assert_noop!(
+                activate(),
+                pallet_treasury::Error::<Runtime>::SettlementPolicyUnavailable,
+            );
+        }
+        assert_ok!(NominationPools::set_claim_permission(
+            treasury_origin,
+            pools::ClaimPermission::PermissionlessWithdraw,
+        ));
+
+        let delay = 2;
+        register(&treasury, &operator, OPERATOR, 0);
+        register(&treasury, &delayed, OPERATOR, delay);
+        register(&treasury, &operator, WITHDRAW, 0);
+        assert!(Balances::reserved_balance(&treasury) > 0);
+        let compound = RuntimeCall::NominationPools(pools::Call::bond_extra {
+            extra: BondExtra::Rewards,
+        });
+        assert_ok!(Proxy::announce(
+            RuntimeOrigin::signed(delayed.clone()),
+            treasury.clone().into(),
+            BlakeTwo256::hash_of(&compound),
+        ));
+        assert_ok!(activate());
+
+        assert_ok!(Balances::transfer_keep_alive(
+            RuntimeOrigin::signed(depositor),
+            NominationPools::generate_reward_account(POOL).into(),
+            4 * BOND,
+        ));
+        let treasury_before = Balances::free_balance(&treasury);
+        let filtered = || Err(frame_system::Error::<Runtime>::CallFiltered.into());
+        assert_ok!(proxy(&treasury, &operator, OPERATOR, bond_extra()));
+        assert_proxy_executed(filtered());
+        System::set_block_number(System::block_number() + delay);
+        assert_ok!(Proxy::proxy_announced(
+            RuntimeOrigin::signed(operator.clone()),
+            delayed.clone().into(),
+            treasury.clone().into(),
+            Some(OPERATOR),
+            Box::new(compound),
+        ));
+        assert_proxy_executed(filtered());
+        assert!(Proxy::announcements(delayed).0.is_empty());
+        assert_eq!(PoolMembers::<Runtime>::get(&treasury).unwrap().points, BOND);
+        assert_eq!(Balances::free_balance(&treasury), treasury_before);
+        assert_eq!(
+            NominationPools::api_pending_rewards(treasury.clone()),
+            Some(2 * BOND)
+        );
+        assert_noop!(
+            NominationPools::bond_extra_other(
+                RuntimeOrigin::signed(operator.clone()),
+                treasury.clone().into(),
+                BondExtra::Rewards,
+            ),
+            pools::Error::<Runtime>::DoesNotHavePermission,
+        );
+
+        assert_ok!(proxy(
+            &treasury,
+            &operator,
+            OPERATOR,
+            unbond(treasury.clone().into(), BOND),
+        ));
+        assert_proxy_executed(Ok(()));
+        assert_eq!(
+            Balances::free_balance(&treasury),
+            treasury_before + 2 * BOND
+        );
+        let maturity = BondingDuration::get();
+        let withdraw = withdraw(treasury.clone().into());
+        pallet_staking::CurrentEra::<Runtime>::put(maturity - 1);
+        assert_ok!(proxy(&treasury, &operator, WITHDRAW, withdraw.clone()));
+        assert_proxy_executed(Err(pools::Error::<Runtime>::CannotWithdrawAny.into()));
+        pallet_staking::CurrentEra::<Runtime>::put(maturity);
+        assert_ok!(proxy(&treasury, &operator, WITHDRAW, withdraw));
+        assert_proxy_executed(Ok(()));
+        assert_eq!(
+            Balances::free_balance(&treasury),
+            treasury_before + 3 * BOND
+        );
+        assert!(PoolMembers::<Runtime>::get(&treasury).is_none());
+    });
+}

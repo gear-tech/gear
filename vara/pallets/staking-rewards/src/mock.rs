@@ -271,6 +271,7 @@ impl pallet_treasury::Config for Test {
     type Paymaster = PayFromAccount<Balances, TreasuryAccount>;
     type BalanceConverter = UnityAssetBalanceConversion;
     type PayoutPeriod = ConstU64<10>;
+    type SettlementPolicy = ();
 }
 
 parameter_types! {
@@ -776,6 +777,7 @@ pub(crate) mod two_block_producers {
         type Paymaster = PayFromAccount<Balances, TreasuryAccount>;
         type BalanceConverter = UnityAssetBalanceConversion;
         type PayoutPeriod = ConstU64<10>;
+        type SettlementPolicy = ();
     }
 
     impl pallet_sudo::Config for Test {

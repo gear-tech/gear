@@ -40,13 +40,16 @@
 // --output=./substrate/frame/treasury/src/weights.rs
 // --header=./substrate/HEADER-APACHE2
 // --template=./substrate/.maintain/frame-weight-template.hbs
+//
+// Settlement adjustments below are bootstrap charges, not benchmark results.
+// Replace them with the Vara treasury benchmark output before production activation.
 
 #![cfg_attr(rustfmt, rustfmt_skip)]
 #![allow(unused_parens)]
 #![allow(unused_imports)]
 #![allow(missing_docs)]
 
-use frame_support::{traits::Get, weights::{Weight, constants::RocksDbWeight}};
+use frame_support::{traits::Get, weights::{RuntimeDbWeight, Weight, constants::RocksDbWeight}};
 use core::marker::PhantomData;
 
 /// Weight functions needed for `pallet_treasury`.
@@ -54,10 +57,83 @@ pub trait WeightInfo {
 	fn spend_local() -> Weight;
 	fn remove_approval() -> Weight;
 	fn on_initialize_proposals(p: u32, ) -> Weight;
+	fn on_initialize_settlement(p: u32) -> Weight;
+	fn on_initialize_settlement_blocked() -> Weight;
 	fn spend() -> Weight;
 	fn payout() -> Weight;
 	fn check_status() -> Weight;
 	fn void_spend() -> Weight;
+	fn activate_settlement_policy() -> Weight;
+	fn spend_from_reserve() -> Weight;
+}
+
+// FRAME's existing MaxEncodedLen proof charges for a u128 singleton, a System
+// Account, and an approval list of up to 100 indices, respectively.
+const BALANCE_PROOF: u64 = 511;
+const ACCOUNT_PROOF: u64 = 2603;
+const APPROVALS_PROOF: u64 = 897;
+// A next-key probe can visit the queried path and the adjacent path it finds;
+// charge each as a full map lookup (using the historical Spends proof charge).
+const PREFIX_PROOF: u64 = 2 * 3538;
+// CPU allowances reuse whole historical treasury operations of comparable size.
+const SPEND_REF_TIME: u64 = 14_842_000;
+const CHECK_STATUS_REF_TIME: u64 = 12_480_000;
+const REMOVE_APPROVAL_REF_TIME: u64 = 6_567_000;
+const HOOK_REF_TIME: u64 = 41_451_020;
+
+fn charge(db: RuntimeDbWeight, ref_time: u64, proof: u64, reads: u64, writes: u64) -> Weight {
+	Weight::from_parts(ref_time, proof).saturating_add(db.reads_writes(reads, writes))
+}
+
+fn hook_adjustment(db: RuntimeDbWeight, p: u32) -> Weight {
+	// Reserve read, treasury account, inactive and total issuance (not all
+	// included by the legacy benchmark whitelist), and the storage layer key.
+	// Budget one proposal proof in addition to both account proofs per approval.
+	charge(db, SPEND_REF_TIME, ACCOUNT_PROOF + 4 * BALANCE_PROOF, 6, 4)
+		.saturating_add(Weight::from_parts(0, 2583).saturating_mul(p.into()))
+}
+
+fn hook_settlement_adjustment(db: RuntimeDbWeight) -> Weight {
+	// Commitment read and additional liquidity checks before and after spend.
+	charge(db, CHECK_STATUS_REF_TIME, BALANCE_PROOF, 3, 0)
+}
+
+fn blocked_hook_weight(db: RuntimeDbWeight) -> Weight {
+	// Full hook up to the shortfall: account, Deactivated and issuance update,
+	// storage layer key, reserve and commitment; no approval or bounty walk.
+	charge(db, HOOK_REF_TIME, ACCOUNT_PROOF + 6 * BALANCE_PROOF, 10, 4)
+}
+
+fn spend_adjustment(db: RuntimeDbWeight) -> Weight {
+	// Charge both possible paths: initial Spends prefix probe and, once
+	// enforced, a liquid pot read. The two balance markers are bounded.
+	charge(db, SPEND_REF_TIME, PREFIX_PROOF + ACCOUNT_PROOF + 2 * BALANCE_PROOF, 5, 1)
+}
+
+fn payout_adjustment(db: RuntimeDbWeight) -> Weight {
+	// Outstanding and reserve reads, pre/post payment pot reads, and release.
+	charge(db, SPEND_REF_TIME, ACCOUNT_PROOF + 2 * BALANCE_PROOF, 4, 1)
+}
+
+fn release_adjustment(db: RuntimeDbWeight) -> Weight {
+	charge(db, REMOVE_APPROVAL_REF_TIME, BALANCE_PROOF, 1, 1)
+}
+
+fn activation_weight(db: RuntimeDbWeight) -> Weight {
+	// Vara's guard checks a Proxies row with up to 32 definitions (pinned SDK
+	// proxy(p) execution/proof as a basis), Bonded, ClaimPermissions and both
+	// approval lists. It probes Multisigs and Spends. The reserved and liquid
+	// balance reads share an account proof; charge both treasury markers too.
+	let proxy_ref_time = 19_655_145 + 36_306 * 32;
+	let proof = 4706 + 3 * ACCOUNT_PROOF + 2 * APPROVALS_PROOF + 2 * PREFIX_PROOF
+		+ 2 * BALANCE_PROOF;
+	charge(db, SPEND_REF_TIME + proxy_ref_time + 3 * CHECK_STATUS_REF_TIME, proof, 13, 2)
+}
+
+fn reserve_spend_adjustment(db: RuntimeDbWeight) -> Weight {
+	// In addition to the charged spend path: update the reserve and emit the
+	// extra event. The spend charge already includes the reserve read/proof.
+	charge(db, REMOVE_APPROVAL_REF_TIME, 0, 0, 1)
 }
 
 /// Weights for `pallet_treasury` using the Substrate node and recommended hardware.
@@ -105,7 +181,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		//  Measured:  `451 + p * (251 ±0)`
 		//  Estimated: `1887 + p * (5206 ±0)`
 		// Minimum execution time: 33_150_000 picoseconds.
-		Weight::from_parts(41_451_020, 1887)
+		Weight::from_parts(HOOK_REF_TIME, 1887)
 			// Standard Error: 19_018
 			.saturating_add(Weight::from_parts(34_410_759, 0).saturating_mul(p.into()))
 			.saturating_add(T::DbWeight::get().reads(3_u64))
@@ -113,6 +189,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().writes(3_u64))
 			.saturating_add(T::DbWeight::get().writes((3_u64).saturating_mul(p.into())))
 			.saturating_add(Weight::from_parts(0, 5206).saturating_mul(p.into()))
+			.saturating_add(hook_adjustment(T::DbWeight::get(), p))
+	}
+	fn on_initialize_settlement(p: u32) -> Weight {
+		Self::on_initialize_proposals(p)
+			.saturating_add(hook_settlement_adjustment(T::DbWeight::get()))
+	}
+	fn on_initialize_settlement_blocked() -> Weight {
+		blocked_hook_weight(T::DbWeight::get())
 	}
 	/// Storage: `AssetRate::ConversionRateToNative` (r:1 w:0)
 	/// Proof: `AssetRate::ConversionRateToNative` (`max_values`: None, `max_size`: Some(36), added: 2511, mode: `MaxEncodedLen`)
@@ -125,9 +209,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		//  Measured:  `140`
 		//  Estimated: `3501`
 		// Minimum execution time: 14_233_000 picoseconds.
-		Weight::from_parts(14_842_000, 3501)
+		Weight::from_parts(SPEND_REF_TIME, 3501)
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
+			.saturating_add(spend_adjustment(T::DbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -145,6 +230,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		Weight::from_parts(61_291_000, 6208)
 			.saturating_add(T::DbWeight::get().reads(5_u64))
 			.saturating_add(T::DbWeight::get().writes(5_u64))
+			.saturating_add(payout_adjustment(T::DbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -153,9 +239,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		//  Measured:  `198`
 		//  Estimated: `3538`
 		// Minimum execution time: 12_116_000 picoseconds.
-		Weight::from_parts(12_480_000, 3538)
+		Weight::from_parts(CHECK_STATUS_REF_TIME, 3538)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(release_adjustment(T::DbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -167,6 +254,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		Weight::from_parts(11_427_000, 3538)
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
+			.saturating_add(release_adjustment(T::DbWeight::get()))
+	}
+	fn activate_settlement_policy() -> Weight {
+		activation_weight(T::DbWeight::get())
+	}
+	fn spend_from_reserve() -> Weight {
+		Self::spend().saturating_add(reserve_spend_adjustment(T::DbWeight::get()))
 	}
 }
 
@@ -214,7 +308,7 @@ impl WeightInfo for () {
 		//  Measured:  `451 + p * (251 ±0)`
 		//  Estimated: `1887 + p * (5206 ±0)`
 		// Minimum execution time: 33_150_000 picoseconds.
-		Weight::from_parts(41_451_020, 1887)
+		Weight::from_parts(HOOK_REF_TIME, 1887)
 			// Standard Error: 19_018
 			.saturating_add(Weight::from_parts(34_410_759, 0).saturating_mul(p.into()))
 			.saturating_add(RocksDbWeight::get().reads(3_u64))
@@ -222,6 +316,14 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().writes(3_u64))
 			.saturating_add(RocksDbWeight::get().writes((3_u64).saturating_mul(p.into())))
 			.saturating_add(Weight::from_parts(0, 5206).saturating_mul(p.into()))
+			.saturating_add(hook_adjustment(RocksDbWeight::get(), p))
+	}
+	fn on_initialize_settlement(p: u32) -> Weight {
+		Self::on_initialize_proposals(p)
+			.saturating_add(hook_settlement_adjustment(RocksDbWeight::get()))
+	}
+	fn on_initialize_settlement_blocked() -> Weight {
+		blocked_hook_weight(RocksDbWeight::get())
 	}
 	/// Storage: `AssetRate::ConversionRateToNative` (r:1 w:0)
 	/// Proof: `AssetRate::ConversionRateToNative` (`max_values`: None, `max_size`: Some(36), added: 2511, mode: `MaxEncodedLen`)
@@ -234,9 +336,10 @@ impl WeightInfo for () {
 		//  Measured:  `140`
 		//  Estimated: `3501`
 		// Minimum execution time: 14_233_000 picoseconds.
-		Weight::from_parts(14_842_000, 3501)
+		Weight::from_parts(SPEND_REF_TIME, 3501)
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
+			.saturating_add(spend_adjustment(RocksDbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -254,6 +357,7 @@ impl WeightInfo for () {
 		Weight::from_parts(61_291_000, 6208)
 			.saturating_add(RocksDbWeight::get().reads(5_u64))
 			.saturating_add(RocksDbWeight::get().writes(5_u64))
+			.saturating_add(payout_adjustment(RocksDbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -262,9 +366,10 @@ impl WeightInfo for () {
 		//  Measured:  `198`
 		//  Estimated: `3538`
 		// Minimum execution time: 12_116_000 picoseconds.
-		Weight::from_parts(12_480_000, 3538)
+		Weight::from_parts(CHECK_STATUS_REF_TIME, 3538)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(release_adjustment(RocksDbWeight::get()))
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -276,5 +381,12 @@ impl WeightInfo for () {
 		Weight::from_parts(11_427_000, 3538)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
+			.saturating_add(release_adjustment(RocksDbWeight::get()))
+	}
+	fn activate_settlement_policy() -> Weight {
+		activation_weight(RocksDbWeight::get())
+	}
+	fn spend_from_reserve() -> Weight {
+		Self::spend().saturating_add(reserve_spend_adjustment(RocksDbWeight::get()))
 	}
 }

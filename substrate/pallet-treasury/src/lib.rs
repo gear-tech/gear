@@ -78,24 +78,22 @@ mod tests;
 pub mod weights;
 use core::marker::PhantomData;
 
-#[cfg(feature = "runtime-benchmarks")]
-pub use benchmarking::ArgumentsFactory;
-
 extern crate alloc;
 
 use codec::{Decode, Encode, MaxEncodedLen};
+use frame_system::pallet_prelude::BlockNumberFor;
 use scale_info::TypeInfo;
 
 use alloc::{boxed::Box, collections::btree_map::BTreeMap};
 use sp_runtime::{
-    traits::{AccountIdConversion, CheckedAdd, Saturating, StaticLookup, Zero},
+    traits::{AccountIdConversion, CheckedAdd, CheckedSub, Saturating, StaticLookup, Zero},
     Permill, RuntimeDebug,
 };
 
 use frame_support::{
     dispatch::{DispatchResult, DispatchResultWithPostInfo},
     ensure, print,
-    storage::with_storage_layer,
+    storage::{unhashed::contains_prefixed_key, with_storage_layer, StoragePrefixedMap},
     traits::{
         tokens::Pay, Currency, ExistenceRequirement::KeepAlive, Get, Imbalance, OnUnbalanced,
         ReservableCurrency, StoredMap, WithdrawReasons,
@@ -118,6 +116,7 @@ pub type NegativeImbalanceOf<T, I = ()> = <<T as Config<I>>::Currency as Currenc
 >>::NegativeImbalance;
 type AccountIdLookupOf<T> = <<T as frame_system::Config>::Lookup as StaticLookup>::Source;
 type BeneficiaryLookupOf<T, I> = <<T as Config<I>>::BeneficiaryLookup as StaticLookup>::Source;
+type CommitmentBeforeAndAfter<T, I> = (BalanceOf<T, I>, BalanceOf<T, I>);
 
 /// The balance available for legacy treasury settlement (`TRANSFER`, `KeepAlive`).
 pub trait LegacySpendableCurrency<AccountId>: Currency<AccountId> {
@@ -134,6 +133,39 @@ impl<T: pallet_balances::Config<I>, I: 'static> LegacySpendableCurrency<T::Accou
             .saturating_sub(account.frozen.max(T::ExistentialDeposit::get()))
     }
 }
+
+/// Opt-in to commitment accounting for a single, synchronous native-currency paymaster.
+///
+/// An implementation must use exact conversions and pay from the treasury account's
+/// native currency. Once opted in, those semantics must remain compatible with stored spends.
+pub trait SettlementPolicy<T: Config<I>, I: 'static = ()> {
+    fn tracks_native_commitments() -> bool {
+        false
+    }
+
+    /// The treasury's reducible native balance, preserving the account and respecting freezes.
+    fn liquid_balance() -> BalanceOf<T, I> {
+        Zero::zero()
+    }
+
+    fn asset_to_native(_: &T::AssetKind, _: AssetBalanceOf<T, I>) -> Option<BalanceOf<T, I>> {
+        None
+    }
+
+    fn native_to_asset(_: BalanceOf<T, I>) -> Option<(T::AssetKind, AssetBalanceOf<T, I>)> {
+        None
+    }
+
+    /// Reject activation while the runtime has incompatible paths to treasury funds.
+    fn ensure_can_activate() -> DispatchResult {
+        Ok(())
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn benchmark_prepare_activation() {}
+}
+
+impl<T: Config<I>, I: 'static> SettlementPolicy<T, I> for () {}
 
 /// A trait to allow the Treasury Pallet to spend it's funds for other purposes.
 /// There is an expectation that the implementer of this trait will correctly manage
@@ -291,9 +323,8 @@ pub mod pallet {
         #[pallet::constant]
         type PayoutPeriod: Get<BlockNumberFor<Self>>;
 
-        /// Helper type for benchmarks.
-        #[cfg(feature = "runtime-benchmarks")]
-        type BenchmarkHelper: ArgumentsFactory<Self::AssetKind, Self::Beneficiary>;
+        /// Native commitment accounting and runtime-specific activation checks.
+        type SettlementPolicy: SettlementPolicy<Self, I>;
     }
 
     /// Number of proposals that have been made.
@@ -340,6 +371,16 @@ pub mod pallet {
         >,
         OptionQuery,
     >;
+
+    /// Sum of unpaid native spends. Absent until an empty legacy spend map has been verified.
+    #[pallet::storage]
+    pub type OutstandingCommitments<T: Config<I>, I: 'static = ()> =
+        StorageValue<_, BalanceOf<T, I>, OptionQuery>;
+
+    /// Remaining reserve. Its presence, even at zero, permanently enables liquidity checks.
+    #[pallet::storage]
+    pub type SettlementReserve<T: Config<I>, I: 'static = ()> =
+        StorageValue<_, BalanceOf<T, I>, OptionQuery>;
 
     #[pallet::genesis_config]
     #[derive(frame_support::DefaultNoBound)]
@@ -412,6 +453,14 @@ pub mod pallet {
         /// A spend was processed and removed from the storage. It might have been successfully
         /// paid or it may have expired.
         SpendProcessed { index: SpendIndex },
+        /// Native commitment and reserve coverage is now enforced.
+        SettlementPolicyActivated { reserve: BalanceOf<T, I> },
+        /// Governance converted protected reserve into a native commitment.
+        ReserveSpendApproved {
+            index: SpendIndex,
+            amount: BalanceOf<T, I>,
+            remaining_reserve: BalanceOf<T, I>,
+        },
     }
 
     /// Error for the treasury pallet.
@@ -440,6 +489,28 @@ pub mod pallet {
         NotAttempted,
         /// The payment has neither failed nor succeeded yet.
         Inconclusive,
+        /// Native commitment enforcement is unavailable.
+        SettlementPolicyUnavailable,
+        /// Pre-existing spends must be fully processed before new approvals or activation.
+        LegacySpendsOutstanding,
+        /// Settlement policy was already activated.
+        SettlementPolicyAlreadyActive,
+        /// Treasury liquidity cannot cover unpaid commitments and the protected reserve.
+        InsufficientLiquidity,
+        /// The requested reserve spend exceeds the remaining reserve.
+        InsufficientReserve,
+        /// The unpaid commitments or their sum with the reserve would overflow.
+        CommitmentOverflow,
+        /// An unpaid commitment exceeds the tracked total, or the total is missing.
+        CommitmentUnderflow,
+        /// The spend is not exactly representable by the native settlement asset.
+        UnsupportedSettlementAsset,
+        /// Native commitments must have a nonzero value.
+        ZeroCommitment,
+        /// The spend index cannot be incremented.
+        SpendIndexExhausted,
+        /// A protected reserve must be nonzero at activation.
+        ZeroReserve,
     }
 
     #[pallet::hooks]
@@ -634,19 +705,35 @@ pub mod pallet {
             let max_amount = T::SpendOrigin::ensure_origin(origin)?;
             let beneficiary = T::BeneficiaryLookup::lookup(*beneficiary)?;
 
-            let now = frame_system::Pallet::<T>::block_number();
-            let valid_from = valid_from.unwrap_or(now);
-            let expire_at = valid_from.saturating_add(T::PayoutPeriod::get());
-            ensure!(expire_at > now, Error::<T, I>::SpendExpired);
+            let (valid_from, expire_at) = Self::spend_window(valid_from)?;
 
-            let native_amount =
-                T::BalanceConverter::from_asset_balance(amount, *asset_kind.clone())
-                    .map_err(|_| Error::<T, I>::FailedToConvertBalance)?;
+            let asset_kind = *asset_kind;
+            let native_amount = T::BalanceConverter::from_asset_balance(amount, asset_kind.clone())
+                .map_err(|_| Error::<T, I>::FailedToConvertBalance)?;
 
             ensure!(
                 native_amount <= max_amount,
                 Error::<T, I>::InsufficientPermission
             );
+
+            let outstanding = if T::SettlementPolicy::tracks_native_commitments() {
+                let current = Self::commitments_for_admission()?;
+                let amount = Self::native_commitment_amount(&asset_kind, amount)?;
+                ensure!(
+                    amount == native_amount,
+                    Error::<T, I>::UnsupportedSettlementAsset
+                );
+                let next = current
+                    .checked_add(&amount)
+                    .ok_or(Error::<T, I>::CommitmentOverflow)?;
+                if let Some(reserve) = SettlementReserve::<T, I>::get() {
+                    Self::liquidity_surplus(next, reserve)?;
+                }
+                Some(next)
+            } else {
+                None
+            };
+            let (index, next_index) = Self::next_spend_index()?;
 
             with_context::<SpendContext<BalanceOf<T, I>>, _>(|v| {
                 let context = v.or_default();
@@ -657,41 +744,28 @@ pub mod pallet {
                 let spend = context.spend_in_context.entry(max_amount).or_default();
 
                 // Ensure that we don't overflow nor use more than `max_amount`
-                if spend
-                    .checked_add(&native_amount)
-                    .map(|s| s > max_amount)
-                    .unwrap_or(true)
-                {
-                    Err(Error::<T, I>::InsufficientPermission)
-                } else {
-                    *spend = spend.saturating_add(native_amount);
-                    Ok(())
+                match spend.checked_add(&native_amount) {
+                    Some(next) if next <= max_amount => {
+                        *spend = next;
+                        Ok(())
+                    }
+                    _ => Err(Error::<T, I>::InsufficientPermission),
                 }
             })
             .unwrap_or(Ok(()))?;
 
-            let index = SpendCount::<T, I>::get();
-            Spends::<T, I>::insert(
+            if let Some(outstanding) = outstanding {
+                OutstandingCommitments::<T, I>::put(outstanding);
+            }
+            Self::record_spend(
                 index,
-                SpendStatus {
-                    asset_kind: *asset_kind.clone(),
-                    amount,
-                    beneficiary: beneficiary.clone(),
-                    valid_from,
-                    expire_at,
-                    status: PaymentState::Pending,
-                },
-            );
-            SpendCount::<T, I>::put(index + 1);
-
-            Self::deposit_event(Event::AssetSpendApproved {
-                index,
-                asset_kind: *asset_kind,
+                next_index,
+                asset_kind,
                 amount,
                 beneficiary,
                 valid_from,
                 expire_at,
-            });
+            );
             Ok(())
         }
 
@@ -727,8 +801,26 @@ pub mod pallet {
                 Error::<T, I>::AlreadyAttempted
             );
 
+            let commitment = Self::release_amount(&spend.asset_kind, spend.amount)?;
+            let reserve = SettlementReserve::<T, I>::get();
+            if let Some(reserve) = reserve {
+                let (current, _) = commitment.ok_or(Error::<T, I>::CommitmentUnderflow)?;
+                Self::liquidity_surplus(current, reserve)?;
+            }
+
             let id = T::Paymaster::pay(&spend.beneficiary, spend.asset_kind.clone(), spend.amount)
                 .map_err(|_| Error::<T, I>::PayoutError)?;
+            if let Some((_, remaining)) = commitment {
+                // FRAME rolls back the transfer as well if either settlement check fails.
+                ensure!(
+                    T::Paymaster::check_payment(id) == PaymentStatus::Success,
+                    Error::<T, I>::PayoutError
+                );
+                if let Some(reserve) = reserve {
+                    Self::liquidity_surplus(remaining, reserve)?;
+                }
+                OutstandingCommitments::<T, I>::put(remaining);
+            }
 
             spend.status = PaymentState::Attempted { id };
             Spends::<T, I>::insert(index, spend);
@@ -772,6 +864,7 @@ pub mod pallet {
 
             if now > spend.expire_at && !matches!(spend.status, State::Attempted { .. }) {
                 // spend has expired and no further status update is expected.
+                Self::release_commitment(&spend.asset_kind, spend.amount)?;
                 Spends::<T, I>::remove(index);
                 Self::deposit_event(Event::<T, I>::SpendProcessed { index });
                 return Ok(Pays::No.into());
@@ -782,7 +875,13 @@ pub mod pallet {
                 _ => return Err(Error::<T, I>::NotAttempted.into()),
             };
 
-            match T::Paymaster::check_payment(payment_id) {
+            let status = if OutstandingCommitments::<T, I>::exists() {
+                // Tracked payouts have already completed synchronously and released the liability.
+                Status::Success
+            } else {
+                T::Paymaster::check_payment(payment_id)
+            };
+            match status {
                 Status::Failure => {
                     spend.status = PaymentState::Failed;
                     Spends::<T, I>::insert(index, spend);
@@ -824,8 +923,91 @@ pub mod pallet {
                 Error::<T, I>::AlreadyAttempted
             );
 
+            Self::release_commitment(&spend.asset_kind, spend.amount)?;
             Spends::<T, I>::remove(index);
             Self::deposit_event(Event::<T, I>::AssetSpendVoided { index });
+            Ok(())
+        }
+
+        /// Permanently enforce liquid backing for native commitments and the protected reserve.
+        ///
+        /// Root must specify a nonzero reserve and can activate only after pre-existing spends
+        /// have drained and runtime-specific checks have passed. Pilot commitments are not reset.
+        #[pallet::call_index(9)]
+        #[pallet::weight(T::WeightInfo::activate_settlement_policy())]
+        pub fn activate_settlement_policy(
+            origin: OriginFor<T>,
+            #[pallet::compact] reserve: BalanceOf<T, I>,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            ensure!(
+                !Self::settlement_enforced(),
+                Error::<T, I>::SettlementPolicyAlreadyActive
+            );
+            ensure!(
+                T::SettlementPolicy::tracks_native_commitments(),
+                Error::<T, I>::SettlementPolicyUnavailable
+            );
+            ensure!(!reserve.is_zero(), Error::<T, I>::ZeroReserve);
+            let outstanding = Self::commitments_for_admission()?;
+            T::SettlementPolicy::ensure_can_activate()?;
+            Self::liquidity_surplus(outstanding, reserve)?;
+            OutstandingCommitments::<T, I>::put(outstanding);
+            SettlementReserve::<T, I>::put(reserve);
+            Self::deposit_event(Event::SettlementPolicyActivated { reserve });
+            Ok(())
+        }
+
+        /// Convert protected reserve into an ordinary native commitment. Only Root may do this.
+        ///
+        /// Voiding or expiring the resulting spend releases the commitment, not the reserve.
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::spend_from_reserve())]
+        pub fn spend_from_reserve(
+            origin: OriginFor<T>,
+            #[pallet::compact] amount: BalanceOf<T, I>,
+            beneficiary: Box<BeneficiaryLookupOf<T, I>>,
+            valid_from: Option<BlockNumberFor<T>>,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let reserve = SettlementReserve::<T, I>::get()
+                .ok_or(Error::<T, I>::SettlementPolicyUnavailable)?;
+            let outstanding =
+                OutstandingCommitments::<T, I>::get().ok_or(Error::<T, I>::CommitmentUnderflow)?;
+            ensure!(!amount.is_zero(), Error::<T, I>::ZeroCommitment);
+            let remaining_reserve = reserve
+                .checked_sub(&amount)
+                .ok_or(Error::<T, I>::InsufficientReserve)?;
+            let (asset_kind, asset_amount) = T::SettlementPolicy::native_to_asset(amount)
+                .ok_or(Error::<T, I>::UnsupportedSettlementAsset)?;
+            ensure!(
+                Self::native_commitment_amount(&asset_kind, asset_amount)? == amount,
+                Error::<T, I>::UnsupportedSettlementAsset
+            );
+            let beneficiary = T::BeneficiaryLookup::lookup(*beneficiary)?;
+            let (valid_from, expire_at) = Self::spend_window(valid_from)?;
+            let (index, next_index) = Self::next_spend_index()?;
+            let next = outstanding
+                .checked_add(&amount)
+                .ok_or(Error::<T, I>::CommitmentOverflow)?;
+            // The conversion leaves C + R and the actual treasury balance unchanged.
+            Self::liquidity_surplus(next, remaining_reserve)?;
+            OutstandingCommitments::<T, I>::put(next);
+            SettlementReserve::<T, I>::put(remaining_reserve);
+            Self::record_spend(
+                index,
+                next_index,
+                asset_kind,
+                asset_amount,
+                beneficiary,
+                valid_from,
+                expire_at,
+            );
+            Self::deposit_event(Event::ReserveSpendApproved {
+                index,
+                amount,
+                remaining_reserve,
+            });
             Ok(())
         }
     }
@@ -857,6 +1039,118 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
         Approvals::<T, I>::get()
     }
 
+    /// Whether treasury settlement is enforcing commitment and reserve coverage.
+    pub fn settlement_enforced() -> bool {
+        SettlementReserve::<T, I>::exists()
+    }
+
+    fn commitments_for_admission() -> Result<BalanceOf<T, I>, Error<T, I>> {
+        if let Some(outstanding) = OutstandingCommitments::<T, I>::get() {
+            return Ok(outstanding);
+        }
+        // Probe one raw key; uninitialised state with any existing spend is drain-only.
+        ensure!(
+            !contains_prefixed_key(&Spends::<T, I>::final_prefix()),
+            Error::<T, I>::LegacySpendsOutstanding
+        );
+        Ok(Zero::zero())
+    }
+
+    fn native_commitment_amount(
+        asset: &T::AssetKind,
+        amount: AssetBalanceOf<T, I>,
+    ) -> Result<BalanceOf<T, I>, Error<T, I>> {
+        let native = T::SettlementPolicy::asset_to_native(asset, amount)
+            .ok_or(Error::<T, I>::UnsupportedSettlementAsset)?;
+        ensure!(!native.is_zero(), Error::<T, I>::ZeroCommitment);
+        Ok(native)
+    }
+
+    fn release_amount(
+        asset: &T::AssetKind,
+        amount: AssetBalanceOf<T, I>,
+    ) -> Result<Option<CommitmentBeforeAndAfter<T, I>>, Error<T, I>> {
+        let Some(current) = OutstandingCommitments::<T, I>::get() else {
+            return Ok(None);
+        };
+        let amount = Self::native_commitment_amount(asset, amount)?;
+        let remaining = current
+            .checked_sub(&amount)
+            .ok_or(Error::<T, I>::CommitmentUnderflow)?;
+        Ok(Some((current, remaining)))
+    }
+
+    fn release_commitment(asset: &T::AssetKind, amount: AssetBalanceOf<T, I>) -> DispatchResult {
+        if let Some((_, remaining)) = Self::release_amount(asset, amount)? {
+            OutstandingCommitments::<T, I>::put(remaining);
+        }
+        Ok(())
+    }
+
+    fn liquidity_surplus(
+        outstanding: BalanceOf<T, I>,
+        reserve: BalanceOf<T, I>,
+    ) -> Result<BalanceOf<T, I>, Error<T, I>> {
+        let required = outstanding
+            .checked_add(&reserve)
+            .ok_or(Error::<T, I>::CommitmentOverflow)?;
+        T::SettlementPolicy::liquid_balance()
+            .checked_sub(&required)
+            .ok_or(Error::<T, I>::InsufficientLiquidity)
+    }
+
+    fn spend_window(
+        valid_from: Option<BlockNumberFor<T>>,
+    ) -> Result<(BlockNumberFor<T>, BlockNumberFor<T>), Error<T, I>> {
+        let now = frame_system::Pallet::<T>::block_number();
+        let valid_from = valid_from.unwrap_or(now);
+        let expire_at = valid_from.saturating_add(T::PayoutPeriod::get());
+        ensure!(
+            expire_at > now && expire_at > valid_from,
+            Error::<T, I>::SpendExpired
+        );
+        Ok((valid_from, expire_at))
+    }
+
+    fn next_spend_index() -> Result<(SpendIndex, SpendIndex), Error<T, I>> {
+        let index = SpendCount::<T, I>::get();
+        let next = index
+            .checked_add(1)
+            .ok_or(Error::<T, I>::SpendIndexExhausted)?;
+        Ok((index, next))
+    }
+
+    fn record_spend(
+        index: SpendIndex,
+        next_index: SpendIndex,
+        asset_kind: T::AssetKind,
+        amount: AssetBalanceOf<T, I>,
+        beneficiary: T::Beneficiary,
+        valid_from: BlockNumberFor<T>,
+        expire_at: BlockNumberFor<T>,
+    ) {
+        Spends::<T, I>::insert(
+            index,
+            SpendStatus {
+                asset_kind: asset_kind.clone(),
+                amount,
+                beneficiary: beneficiary.clone(),
+                valid_from,
+                expire_at,
+                status: PaymentState::Pending,
+            },
+        );
+        SpendCount::<T, I>::put(next_index);
+        Self::deposit_event(Event::AssetSpendApproved {
+            index,
+            asset_kind,
+            amount,
+            beneficiary,
+            valid_from,
+            expire_at,
+        });
+    }
+
     /// Spend some money and return the weight used, even if settlement fails.
     pub fn spend_funds() -> Weight {
         let mut total_weight = Weight::zero();
@@ -869,6 +1163,15 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
     fn spend_funds_inner(total_weight: &mut Weight) -> DispatchResult {
         let account_id = Self::account_id();
         let mut budget_remaining = T::Currency::legacy_spendable_balance(&account_id);
+        let coverage = if let Some(reserve) = SettlementReserve::<T, I>::get() {
+            *total_weight = T::WeightInfo::on_initialize_settlement_blocked();
+            let outstanding =
+                OutstandingCommitments::<T, I>::get().ok_or(Error::<T, I>::CommitmentUnderflow)?;
+            budget_remaining = budget_remaining.min(Self::liquidity_surplus(outstanding, reserve)?);
+            Some((outstanding, reserve))
+        } else {
+            None
+        };
         Self::deposit_event(Event::Spending { budget_remaining });
 
         let mut missed_any = false;
@@ -906,7 +1209,11 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
             proposals_approvals_len
         });
 
-        *total_weight += T::WeightInfo::on_initialize_proposals(proposals_len);
+        *total_weight = if coverage.is_some() {
+            T::WeightInfo::on_initialize_settlement(proposals_len)
+        } else {
+            T::WeightInfo::on_initialize_proposals(proposals_len)
+        };
 
         // Call Runtime hooks to external pallet using treasury to compute spend funds.
         T::SpendFunds::spend_funds(
@@ -934,6 +1241,10 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
                 sp_runtime::DispatchError::Other("Couldn't settle funds spent by treasury")
             },
         )?;
+
+        if let Some((outstanding, reserve)) = coverage {
+            Self::liquidity_surplus(outstanding, reserve)?;
+        }
 
         Self::deposit_event(Event::Rollover {
             rollover_balance: budget_remaining,
@@ -1001,6 +1312,8 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
     /// 2. Each entry in [`Spends`] should be saved under a key strictly less than current
     ///    [`SpendCount`].
     /// 3. Each entry in [`Spends`] must have `expire_at > valid_from`.
+    /// 4. Once initialized, tracked commitments equal unpaid spends, and enforcement requires
+    ///    initialized accounting.
     #[cfg(any(feature = "try-runtime", test))]
     fn try_state_spends() -> Result<(), sp_runtime::TryRuntimeError> {
         let current_spend_count = SpendCount::<T, I>::get();
@@ -1017,13 +1330,30 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
             Ok(())
         })?;
 
-        Spends::<T, I>::iter().try_for_each(|(_index, spend)| -> DispatchResult {
+        let outstanding = OutstandingCommitments::<T, I>::get();
+        ensure!(
+            outstanding.is_some() || !Self::settlement_enforced(),
+            "Settlement is enforced without initialized commitment accounting."
+        );
+        let mut recomputed: BalanceOf<T, I> = Zero::zero();
+        for (_, spend) in Spends::<T, I>::iter() {
             ensure!(
                 spend.valid_from < spend.expire_at,
                 "Spend cannot expire before it becomes valid."
             );
-            Ok(())
-        })?;
+            if outstanding.is_some() {
+                let amount = Self::native_commitment_amount(&spend.asset_kind, spend.amount)?;
+                if !matches!(spend.status, PaymentState::Attempted { .. }) {
+                    recomputed = recomputed
+                        .checked_add(&amount)
+                        .ok_or(Error::<T, I>::CommitmentOverflow)?;
+                }
+            }
+        }
+        ensure!(
+            outstanding.is_none() || outstanding == Some(recomputed),
+            "Outstanding commitments differ from unpaid native spends."
+        );
 
         Ok(())
     }

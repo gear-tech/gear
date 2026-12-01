@@ -191,16 +191,16 @@ mod tests {
 
     #[test]
     fn treasury_spend_limits_match_origins_and_tracks() {
+        let spend = |amount| {
+            RuntimeCall::Treasury(pallet_treasury::Call::spend {
+                asset_kind: Box::new(()),
+                amount,
+                beneficiary: Box::new(AccountKeyring::Alice.to_account_id()),
+                valid_from: None,
+            })
+        };
         sp_io::TestExternalities::default().execute_with(|| {
             System::set_block_number(1);
-            let spend = |amount| {
-                RuntimeCall::Treasury(pallet_treasury::Call::spend {
-                    asset_kind: Box::new(()),
-                    amount,
-                    beneficiary: Box::new(AccountKeyring::Alice.to_account_id()),
-                    valid_from: None,
-                })
-            };
             for (origin, codec_index, track_id, cap) in [
                 (Origin::SmallTipper, 6, 30, 1_000),
                 (Origin::BigTipper, 7, 31, 5_000),
@@ -220,6 +220,13 @@ mod tests {
                     pallet_treasury::Error::<Runtime>::InsufficientPermission
                 );
             }
+            assert_noop!(
+                spend(Balance::MAX).dispatch(RuntimeOrigin::root()),
+                pallet_treasury::Error::<Runtime>::CommitmentOverflow
+            );
+        });
+        sp_io::TestExternalities::default().execute_with(|| {
+            System::set_block_number(1);
             let root = RuntimeOrigin::root();
             assert_eq!(TracksInfo::track_for(root.caller()), Ok(0));
             assert_ok!(spend(Balance::MAX).dispatch(root));

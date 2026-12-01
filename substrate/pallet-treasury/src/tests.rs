@@ -30,7 +30,10 @@ use frame_support::{
     pallet_prelude::Pays,
     parameter_types,
     traits::{
-        tokens::{ConversionFromAssetBalance, PaymentStatus},
+        tokens::{
+            fungible::Inspect, ConversionFromAssetBalance, Fortitude::Polite, PaymentStatus,
+            Preservation::Preserve,
+        },
         ConstU32, ConstU64, LockableCurrency, OnInitialize,
     },
     PalletId,
@@ -102,6 +105,38 @@ fn set_status(id: u64, s: PaymentStatus) {
     STATUS.with(|m| m.borrow_mut().insert(id, s));
 }
 
+const NATIVE_ASSET: u32 = 0;
+const NATIVE_PAYMENT_ID: u64 = u64::MAX;
+const NATIVE_SETTLEMENT_FLAG: &[u8] = b":test_native_settlement";
+
+fn enable_native_settlement() {
+    frame_support::storage::unhashed::put(NATIVE_SETTLEMENT_FLAG, &true);
+}
+
+pub struct TestSettlementPolicy;
+impl SettlementPolicy<Test> for TestSettlementPolicy {
+    fn tracks_native_commitments() -> bool {
+        frame_support::storage::unhashed::exists(NATIVE_SETTLEMENT_FLAG)
+    }
+
+    fn liquid_balance() -> u64 {
+        Balances::reducible_balance(&Treasury::account_id(), Preserve, Polite)
+    }
+
+    fn asset_to_native(asset: &u32, amount: u64) -> Option<u64> {
+        (*asset == NATIVE_ASSET).then_some(amount)
+    }
+
+    fn native_to_asset(amount: u64) -> Option<(u32, u64)> {
+        Some((NATIVE_ASSET, amount))
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn benchmark_prepare_activation() {
+        enable_native_settlement();
+    }
+}
+
 pub struct TestPay;
 impl Pay for TestPay {
     type Beneficiary = u128;
@@ -115,6 +150,16 @@ impl Pay for TestPay {
         asset_kind: Self::AssetKind,
         amount: Self::Balance,
     ) -> Result<Self::Id, Self::Error> {
+        if asset_kind == NATIVE_ASSET && TestSettlementPolicy::tracks_native_commitments() {
+            let treasury = Treasury::account_id();
+            <Balances as Currency<_>>::transfer(&treasury, who, amount, KeepAlive)
+                .map_err(|_| ())?;
+            if ForceNativePayoutFailure::get() {
+                // Only the post-payout coverage check can catch this new lock.
+                Balances::set_lock(*b"payoutlk", &treasury, u64::MAX, WithdrawReasons::all());
+            }
+            return Ok(NATIVE_PAYMENT_ID);
+        }
         PAID.with(|paid| *paid.borrow_mut().entry((*who, asset_kind)).or_default() += amount);
         Ok(LAST_ID.with(|lid| {
             let x = *lid.borrow();
@@ -123,6 +168,9 @@ impl Pay for TestPay {
         }))
     }
     fn check_payment(id: Self::Id) -> PaymentStatus {
+        if id == NATIVE_PAYMENT_ID {
+            return PaymentStatus::Success;
+        }
         STATUS.with(|s| {
             s.borrow()
                 .get(&id)
@@ -144,6 +192,7 @@ parameter_types! {
     pub TreasuryAccount: u128 = Treasury::account_id();
     pub const SpendPayoutPeriod: u64 = 5;
     static ForceSettlementFailure: bool = false;
+    static ForceNativePayoutFailure: bool = false;
 }
 
 pub struct TestSpendOrigin;
@@ -173,8 +222,12 @@ impl frame_support::traits::EnsureOrigin<RuntimeOrigin> for TestSpendOrigin {
 pub struct MulBy<N>(PhantomData<N>);
 impl<N: Get<u64>> ConversionFromAssetBalance<u64, u32, u64> for MulBy<N> {
     type Error = ();
-    fn from_asset_balance(balance: u64, _asset_id: u32) -> Result<u64, Self::Error> {
-        balance.checked_mul(N::get()).ok_or(())
+    fn from_asset_balance(balance: u64, asset_id: u32) -> Result<u64, Self::Error> {
+        if asset_id == NATIVE_ASSET && TestSettlementPolicy::tracks_native_commitments() {
+            Ok(balance)
+        } else {
+            balance.checked_mul(N::get()).ok_or(())
+        }
     }
     #[cfg(feature = "runtime-benchmarks")]
     fn ensure_successful(_: u32) {}
@@ -223,8 +276,7 @@ impl Config for Test {
     type Paymaster = TestPay;
     type BalanceConverter = MulBy<ConstU64<2>>;
     type PayoutPeriod = SpendPayoutPeriod;
-    #[cfg(feature = "runtime-benchmarks")]
-    type BenchmarkHelper = ();
+    type SettlementPolicy = TestSettlementPolicy;
 }
 
 pub struct ExtBuilder {}
@@ -524,7 +576,7 @@ fn genesis_funding_works() {
         );
         assert_eq!(
             Treasury::pot(),
-            initial_funding - Balances::minimum_balance()
+            initial_funding - <Balances as Currency<_>>::minimum_balance()
         );
     });
 }
@@ -1009,6 +1061,163 @@ fn check_status_works() {
         let info = Treasury::check_status(RuntimeOrigin::signed(1), 4).unwrap();
         assert_eq!(info.pays_fee, Pays::No);
         System::assert_last_event(Event::<Test, _>::SpendProcessed { index: 4 }.into());
+    });
+}
+
+#[test]
+fn legacy_claims_drain_before_native_accounting_begins() {
+    ExtBuilder::default().build().execute_with(|| {
+        let root = RuntimeOrigin::root();
+        let signed = RuntimeOrigin::signed(1);
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 1),
+            Error::<Test>::SettlementPolicyUnavailable
+        );
+        assert_ok!(Treasury::spend(
+            root.clone(),
+            Box::new(1),
+            1,
+            Box::new(6),
+            None
+        ));
+        assert_ok!(Treasury::payout(signed.clone(), 0));
+        enable_native_settlement();
+
+        let approve_native =
+            || Treasury::spend(root.clone(), Box::new(NATIVE_ASSET), 2, Box::new(6), None);
+        assert_noop!(approve_native(), Error::<Test>::LegacySpendsOutstanding);
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 1),
+            Error::<Test>::LegacySpendsOutstanding
+        );
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        assert_ok!(Treasury::do_try_state());
+
+        let id = get_payment_id(0).unwrap();
+        set_status(id, PaymentStatus::Failure);
+        assert_ok!(Treasury::check_status(signed.clone(), 0));
+        assert_ok!(Treasury::payout(signed.clone(), 0));
+        assert_ok!(Treasury::check_status(signed, 0));
+
+        assert_ok!(approve_native());
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(2));
+        assert!(Spends::<Test>::contains_key(1));
+        assert_ok!(Treasury::do_try_state());
+        drop(Balances::make_free_balance_be(&Treasury::account_id(), 2));
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 1),
+            Error::<Test>::InsufficientLiquidity
+        );
+        assert_ok!(Treasury::void_spend(root.clone(), 1));
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(0));
+        assert_ok!(Treasury::activate_settlement_policy(root, 1));
+    });
+}
+
+#[test]
+fn reserve_conversion_preserves_coverage_and_releases_commitments_once() {
+    ExtBuilder::default().build().execute_with(|| {
+        enable_native_settlement();
+        let root = RuntimeOrigin::root();
+        let signed = RuntimeOrigin::signed(1);
+        let treasury = Treasury::account_id();
+        drop(Balances::make_free_balance_be(&treasury, 101));
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 0),
+            Error::<Test>::ZeroReserve
+        );
+        assert_eq!(SettlementReserve::<Test>::get(), None);
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        assert_eq!(SpendCount::<Test>::get(), 0);
+        assert_ok!(Treasury::activate_settlement_policy(root.clone(), 90));
+        let approve = |amount, beneficiary| {
+            Treasury::spend(
+                root.clone(),
+                Box::new(NATIVE_ASSET),
+                amount,
+                Box::new(beneficiary),
+                None,
+            )
+        };
+        assert_ok!(approve(10, treasury));
+        assert_noop!(approve(1, 6), Error::<Test>::InsufficientLiquidity);
+        assert_noop!(
+            Treasury::spend_from_reserve(signed.clone(), 40, Box::new(6), None),
+            BadOrigin
+        );
+        assert_noop!(
+            Treasury::spend_from_reserve(root.clone(), 91, Box::new(6), None),
+            Error::<Test>::InsufficientReserve
+        );
+        assert_noop!(
+            Treasury::spend_from_reserve(root.clone(), 0, Box::new(6), None),
+            Error::<Test>::ZeroCommitment
+        );
+        assert_ok!(Treasury::spend_from_reserve(
+            root.clone(),
+            40,
+            Box::new(6),
+            None
+        ));
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(50));
+        assert_eq!(SettlementReserve::<Test>::get(), Some(50));
+        OutstandingCommitments::<Test>::put(49);
+        assert_eq!(
+            Treasury::do_try_state(),
+            Err(sp_runtime::DispatchError::Other(
+                "Outstanding commitments differ from unpaid native spends."
+            ))
+        );
+        OutstandingCommitments::<Test>::put(50);
+        assert_ok!(Treasury::do_try_state());
+
+        // A locked token can make a funded pot illiquid; no payout should start in deficit.
+        Balances::set_lock(*b"lockvars", &treasury, 2, WithdrawReasons::all());
+        assert_noop!(
+            Treasury::payout(signed.clone(), 1),
+            Error::<Test>::InsufficientLiquidity
+        );
+        Balances::remove_lock(*b"lockvars", &treasury);
+
+        ForceNativePayoutFailure::set(true);
+        assert_noop!(
+            Treasury::payout(signed.clone(), 1),
+            Error::<Test>::InsufficientLiquidity
+        );
+        ForceNativePayoutFailure::set(false);
+        assert_eq!(Balances::free_balance(6), 0);
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(50));
+
+        assert_ok!(Treasury::payout(signed.clone(), 1));
+        assert_eq!(Balances::free_balance(6), 40);
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(10));
+        assert_noop!(
+            Treasury::payout(signed.clone(), 1),
+            Error::<Test>::AlreadyAttempted
+        );
+        assert_ok!(Treasury::check_status(signed.clone(), 1));
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(10));
+
+        // A self-payment settles the commitment without debiting the treasury.
+        assert_ok!(Treasury::payout(signed.clone(), 0));
+        assert_eq!(Balances::free_balance(treasury), 61);
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(0));
+        assert_ok!(approve(10, 6));
+        System::set_block_number(6);
+        assert_err_ignore_postinfo!(
+            Treasury::check_status(signed.clone(), 2),
+            Error::<Test>::NotAttempted
+        );
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(10));
+        System::set_block_number(7);
+        assert_ok!(Treasury::check_status(signed, 2));
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(0));
+        assert_eq!(SettlementReserve::<Test>::get(), Some(50));
+        assert_ok!(Treasury::do_try_state());
+        assert_noop!(
+            Treasury::activate_settlement_policy(root, 0),
+            Error::<Test>::SettlementPolicyAlreadyActive
+        );
     });
 }
 

@@ -244,6 +244,7 @@ runtime-benchmarks = [
     "pallet-beefy-mmr/runtime-benchmarks",
     "pallet-timestamp/runtime-benchmarks",
     "pallet-utility/runtime-benchmarks",
+    "pallet-treasury/runtime-benchmarks",
     "pallet-gear/runtime-benchmarks",
     "pallet-gear-voucher/runtime-benchmarks",
     "pallet-gear-builtin/runtime-benchmarks",

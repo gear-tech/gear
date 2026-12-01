@@ -37,6 +37,16 @@ General spending/proposal protocol:
 - `check_status` - Check the status of the spend and remove it from the storage
   if processed
 - `void_spend` - Void previously approved spend
+- `activate_settlement_policy` - Root permanently enables liquid backing for
+  native spends and sets the protected reserve.
+- `spend_from_reserve` - Root commits an exact amount from the reserve to a
+  beneficiary. The beneficiary is paid through the usual `payout` call.
+
+Vara tracks unpaid native spends during the pilot without requiring liquid
+backing. After activation, an ordinary approval or payout must leave enough
+transferable balance to cover all remaining commitments and the reserve.
+Periodic awards and bounties can use only the surplus. Voiding or letting a
+reserve-funded spend expire releases the commitment but does not refill the reserve.
 
 
 ## Release
