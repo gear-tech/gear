@@ -305,6 +305,10 @@ fn root_and_whitelist_enact_legacy_calls_and_existing_approvals_are_funded() {
         Treasury::on_initialize(period);
 
         assert_eq!(Treasury::pot(), 0);
+        assert_eq!(
+            Balances::free_balance(Treasury::account_id()),
+            EXISTENTIAL_DEPOSIT
+        );
         assert!(Treasury::approvals().is_empty());
         assert_eq!(Balances::free_balance(beneficiary()), 3 * AMOUNT);
         assert_eq!(
@@ -335,32 +339,92 @@ fn root_and_whitelist_enact_legacy_calls_and_existing_approvals_are_funded() {
 }
 
 #[test]
-fn staking_lock_prevents_debit_for_legacy_treasury_settlement() {
+fn staking_lock_limits_legacy_treasury_settlement_to_spendable_funds() {
     ext().execute_with(|| {
         let treasury = Treasury::account_id();
-        fund_treasury(AMOUNT);
+        let beneficiary = beneficiary();
+        let proposer = AccountKeyring::Alice.to_account_id();
+        let bounty_account = Bounties::bounty_account_id(0);
+        let bounty_value = BountyValueMinimum::get();
+        let local_amount = bounty_value + 1;
+        let locked = local_amount + EXISTENTIAL_DEPOSIT;
+        let spend_at = |period_number| {
+            let block = SpendPeriod::get() * period_number;
+            System::set_block_number(block);
+            Treasury::on_initialize(block);
+        };
+
+        fund_treasury(local_amount);
         assert_ok!(Staking::bond(
             RuntimeOrigin::signed(treasury.clone()),
-            AMOUNT,
+            locked,
             pallet_staking::RewardDestination::Staked,
         ));
         assert_ok!(Treasury::spend_local(
             spender(),
-            AMOUNT,
-            MultiAddress::Id(beneficiary()),
+            local_amount,
+            MultiAddress::Id(beneficiary.clone()),
         ));
+        propose_bounty();
+        assert_ok!(Bounties::approve_bounty(spender(), 0));
         let issuance = Balances::total_issuance();
-        let treasury_balance = Balances::free_balance(&treasury);
-        let period = SpendPeriod::get();
-        System::set_block_number(period);
-        Treasury::on_initialize(period);
 
-        // Legacy settlement credits the beneficiary before trying to debit the locked pot.
-        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
-        assert_eq!(Balances::free_balance(&treasury), treasury_balance);
-        assert_eq!(Balances::total_issuance(), issuance + AMOUNT);
+        spend_at(1);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert_eq!(BountyApprovals::<Runtime>::get().as_slice(), &[0]);
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Approved,
+        );
+        assert_eq!(
+            Balances::reserved_balance(&proposer),
+            BountyDepositBase::get()
+        );
+        assert_eq!(Balances::free_balance(&beneficiary), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), 0);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        // The bounty fits exactly; the local proposal is one base unit short.
+        fund_treasury(bounty_value);
+        spend_at(2);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert!(BountyApprovals::<Runtime>::get().is_empty());
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Funded,
+        );
+        assert_eq!(Balances::reserved_balance(&proposer), 0);
+        assert_eq!(Balances::free_balance(&beneficiary), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        fund_treasury(local_amount);
+        spend_at(3);
         assert!(Treasury::approvals().is_empty());
         assert!(Treasury::proposals(0).is_none());
+        assert_eq!(Balances::free_balance(&beneficiary), local_amount);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        // An affordable later period must not pay either item again.
+        fund_treasury(local_amount + bounty_value);
+        spend_at(4);
+        assert_eq!(Balances::free_balance(&beneficiary), local_amount);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(
+            Balances::free_balance(&treasury),
+            locked + local_amount + bounty_value
+        );
+        assert_eq!(Balances::total_issuance(), issuance);
     });
 }
 

@@ -35,6 +35,7 @@ members = [
   "substrate/sc-consensus-beefy",
   "substrate/pallet-beefy",
   "substrate/pallet-session",
+  "substrate/pallet-treasury",
   "substrate/sp-application-crypto",
   "substrate/sp-runtime",
   "substrate/sp-session",
@@ -805,6 +806,7 @@ sc-rpc-spec-v2 = { path = "substrate/rpc-spec-v2" }
 substrate-test-runtime = { path = "substrate/test-runtime" }
 pallet-beefy = { path = "substrate/pallet-beefy" }
 pallet-session = { path = "substrate/pallet-session" }
+pallet-treasury = { path = "substrate/pallet-treasury" }
 sc-consensus-beefy = { path = "substrate/sc-consensus-beefy" }
 sc-cli = { path = "substrate/cli" }
 sc-rpc-server = { path = "substrate/rpc-servers" }
