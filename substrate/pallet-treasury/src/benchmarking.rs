@@ -175,7 +175,6 @@ mod benchmarks {
         setup_pot_account::<T, I>();
         T::SettlementPolicy::benchmark_prepare_activation();
         let pot = Treasury::<T, I>::pot();
-        T::Currency::deactivate(pot);
         Deactivated::<T, I>::put(pot);
         OutstandingCommitments::<T, I>::put(BalanceOf::<T, I>::zero());
         frame_system::Pallet::<T>::set_block_number(now);

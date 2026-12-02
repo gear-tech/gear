@@ -653,6 +653,49 @@ fn modern_payout_can_retry_after_funding_but_pays_only_once() {
 }
 
 #[test]
+fn treasury_settlement_legacy_payout_preserves_ed_before_new_admission() {
+    let mut ext = ext();
+    let approve = || dispatch(spend(AMOUNT, None), spender());
+    ext.execute_with(|| {
+        fund_treasury(AMOUNT - EXISTENTIAL_DEPOSIT);
+        assert_ok!(approve());
+        // Keep the approved spend and its index, but omit post-upgrade accounting.
+        OutstandingCommitments::<Runtime>::kill();
+    });
+    ext.commit_all().unwrap();
+
+    ext.execute_with(|| {
+        let treasury = Treasury::account_id();
+        let legacy = Spends::<Runtime>::get(0).expect("pre-upgrade approval");
+        System::set_block_number(2);
+        Treasury::on_initialize(2);
+        assert_eq!(Balances::free_balance(&treasury), AMOUNT);
+        assert_noop!(
+            Treasury::payout(signed(), 0),
+            TreasuryError::<Runtime>::PayoutError
+        );
+        assert_eq!(Spends::<Runtime>::get(0), Some(legacy));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), None);
+        assert_noop!(approve(), TreasuryError::<Runtime>::LegacySpendsOutstanding);
+
+        fund_treasury(EXISTENTIAL_DEPOSIT);
+        assert_ok!(Treasury::payout(signed(), 0));
+        assert_eq!(Balances::free_balance(&treasury), EXISTENTIAL_DEPOSIT);
+        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
+        assert_ok!(Treasury::check_status(signed(), 0));
+        assert!(!Spends::<Runtime>::contains_key(0));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), None);
+        assert_noop!(approve(), TreasuryError::<Runtime>::LegacySpendsOutstanding);
+
+        System::set_block_number(3);
+        Treasury::on_initialize(3);
+        assert_ok!(approve());
+        assert!(Spends::<Runtime>::contains_key(1));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+    });
+}
+
+#[test]
 fn modern_spends_keep_their_validity_window_and_can_be_voided() {
     ext().execute_with(|| {
         let payout = |index| RuntimeCall::Treasury(TreasuryCall::payout { index });

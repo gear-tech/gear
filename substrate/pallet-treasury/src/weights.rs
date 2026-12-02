@@ -79,8 +79,6 @@ const ACCOUNT_PROOF: u64 = 2603;
 const APPROVALS_PROOF: u64 = 897;
 const INDEX_PROOF: u64 = 499;
 const SPEND_PROOF: u64 = 3538;
-// The separate Vara Multisigs next-key probe can visit two paths.
-const MULTISIG_PREFIX_PROOF: u64 = 2 * SPEND_PROOF;
 // CPU allowances reuse whole historical treasury operations of comparable size.
 const SPEND_REF_TIME: u64 = 14_842_000;
 const CHECK_STATUS_REF_TIME: u64 = 12_480_000;
@@ -135,12 +133,11 @@ fn release_adjustment(db: RuntimeDbWeight) -> Weight {
 fn activation_weight(db: RuntimeDbWeight) -> Weight {
 	// Vara's guard checks a Proxies row with up to 32 definitions (pinned SDK
 	// proxy(p) execution/proof as a basis), Bonded, ClaimPermissions and both
-	// approval lists. It probes Multisigs; fresh activation also reads SpendCount.
+	// approval lists. Fresh activation also reads SpendCount.
 	// The reserved and liquid balance reads share an account proof.
 	let proxy_ref_time = 19_655_145 + 36_306 * 32;
-	let proof = 4706 + 3 * ACCOUNT_PROOF + 2 * APPROVALS_PROOF + MULTISIG_PREFIX_PROOF
-		+ INDEX_PROOF + 2 * BALANCE_PROOF;
-	charge(db, SPEND_REF_TIME + proxy_ref_time + 3 * CHECK_STATUS_REF_TIME, proof, 12, 2)
+	let proof = 4706 + 3 * ACCOUNT_PROOF + 2 * APPROVALS_PROOF + INDEX_PROOF + 2 * BALANCE_PROOF;
+	charge(db, SPEND_REF_TIME + proxy_ref_time + 3 * CHECK_STATUS_REF_TIME, proof, 11, 2)
 }
 
 fn reserve_spend_adjustment(db: RuntimeDbWeight) -> Weight {

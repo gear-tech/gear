@@ -27,7 +27,6 @@ use frame_support::{
     pallet_prelude::{
         InvalidTransaction, TransactionLongevity, TransactionValidityError, ValidTransaction,
     },
-    storage::{generator::StorageDoubleMap, unhashed::contains_prefixed_key},
     traits::tokens::{Fortitude::Polite, Pay, PaymentStatus, Preservation::Preserve, fungible},
     weights::ConstantMultiplier,
 };
@@ -995,11 +994,6 @@ impl pallet_treasury::SettlementPolicy<Runtime> for TreasurySettlementPolicy {
                 && !matches!(
                     pallet_nomination_pools::ClaimPermissions::<Runtime>::get(&treasury),
                     ClaimPermission::PermissionlessCompound | ClaimPermission::PermissionlessAll
-                )
-                && !contains_prefixed_key(
-                    &pallet_multisig::Multisigs::<Runtime>::storage_double_map_final_key1(
-                        &treasury
-                    ),
                 ),
             Error::<Runtime>::SettlementPolicyUnavailable,
         );
@@ -1008,7 +1002,7 @@ impl pallet_treasury::SettlementPolicy<Runtime> for TreasurySettlementPolicy {
                 && pallet_bounties::BountyApprovals::<Runtime>::get().is_empty(),
             Error::<Runtime>::LegacySpendsOutstanding,
         );
-        // Other reservations may be slashable (e.g. bounty curator deposits).
+        // Pending multisigs reserve funds on their depositor; only proxy deposits may remain.
         ensure!(
             Balances::reserved_balance(&treasury) == deposit,
             Error::<Runtime>::SettlementPolicyUnavailable,

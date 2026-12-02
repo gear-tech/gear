@@ -205,7 +205,13 @@ macro_rules! impl_runtime_apis_plus_common {
 					impl baseline::Config for Runtime {}
 
 					use frame_support::traits::WhitelistedStorageKeys;
-					let whitelist: Vec<TrackedStorageKey> = AllPalletsWithSystem::whitelisted_storage_keys();
+					let mut whitelist: Vec<TrackedStorageKey> = AllPalletsWithSystem::whitelisted_storage_keys();
+					if config.pallet.as_slice() == b"pallet_treasury" {
+						// A changed pot updates inactive issuance and reads total issuance.
+						let total = pallet_balances::TotalIssuance::<Runtime>::hashed_key();
+						let inactive = pallet_balances::InactiveIssuance::<Runtime>::hashed_key();
+						whitelist.retain(|key| key.key.as_slice() != total.as_slice() && key.key.as_slice() != inactive.as_slice());
+					}
 
 					let mut batches = Vec::<BenchmarkBatch>::new();
 					let params = (&config, &whitelist);

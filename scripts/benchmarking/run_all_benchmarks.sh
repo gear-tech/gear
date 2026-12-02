@@ -237,6 +237,10 @@ for PALLET in "${PALLETS[@]}"; do
       EXTRINSICS=("*")
     fi
   fi
+  if [[ "$PALLET" == pallet_treasury && "${SELECTED_EXTRINSICS:-*}" != '*' ]]; then
+    echo "[-] Treasury weights require all benchmarks; set SELECTED_EXTRINSICS='*'." >&2
+    exit 1
+  fi
 
   WEIGHT_FILE="./${WEIGHTS_OUTPUT}/${PALLET}.rs"
   touch "$WEIGHT_FILE"

@@ -813,6 +813,36 @@ fn treasury_settlement_rejects_unsafe_proxies_and_direct_staking() {
 }
 
 #[test]
+fn treasury_settlement_waits_for_treasury_funded_multisig_deposit() {
+    with_accounts(|treasury, _, other, _| {
+        let origin = RuntimeOrigin::signed(treasury);
+        let hash = [1; 32];
+        let when = Multisig::timepoint();
+        assert_ok!(Multisig::approve_as_multi(
+            origin.clone(),
+            2,
+            vec![other.clone()],
+            None,
+            hash,
+            Default::default(),
+        ));
+        let activate = || Treasury::activate_settlement_policy(RuntimeOrigin::root(), BOND);
+        assert_noop!(
+            activate(),
+            pallet_treasury::Error::<Runtime>::SettlementPolicyUnavailable
+        );
+        assert_ok!(Multisig::cancel_as_multi(
+            origin,
+            2,
+            vec![other],
+            when,
+            hash
+        ));
+        assert_ok!(activate());
+    });
+}
+
+#[test]
 fn treasury_settlement_keeps_pool_exit_but_blocks_announced_compounding() {
     with_pool(|treasury, depositor, operator, delayed| {
         let activate = || Treasury::activate_settlement_policy(RuntimeOrigin::root(), BOND);

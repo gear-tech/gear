@@ -42,10 +42,13 @@ General spending/proposal protocol:
 - `increase_reserve` - After activation, Root may add uncommitted transferable
   funds to the reserve. This moves no funds and leaves unpaid commitments unchanged.
 
-Vara starts tracking unpaid native spends once all pre-upgrade `Spends` entries
-have been cleared and the chain has verified their absence. This may take
-additional blocks after the last legacy spend is cleared. During the pilot,
-`spend` does not require liquid backing.
+Vara's native payouts preserve the Treasury account's existential deposit (ED),
+including for pre-upgrade spends. If the free balance is exactly the payout
+amount, top up the Treasury by the ED before retrying `payout`, then call
+`check_status` to clear the paid entry. New native spends remain blocked until
+bounded reconciliation verifies that all pre-upgrade `Spends` entries are gone.
+This may take additional blocks after the last entry is cleared. During the
+pilot, `spend` does not require liquid backing.
 After activation, `spend` and `payout` must leave enough transferable balance
 to cover all remaining commitments and the reserve. Legacy `spend_local`
 approvals can still queue without backing; periodic awards and bounties use
