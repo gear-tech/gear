@@ -35,7 +35,7 @@ use {sp_runtime::TryRuntimeError, sp_std::collections::btree_map::BTreeMap};
 
 const PREDECESSOR_SPEC_VERSION: u32 = 11_000;
 const FIRST_FIVE_KEY_SPEC_VERSION: u32 = 2_01_00;
-const MIGRATION_SPEC_VERSION: u32 = 2_01_01;
+const MIGRATION_SPEC_VERSION: u32 = 2_02_00;
 type HistoricalUpdate = (u32, HistoricalRoot, HistoricalRoot);
 
 impl_opaque_keys! {
@@ -1168,6 +1168,7 @@ mod tests {
             pallet_beefy::GenesisBlock::<Runtime>::put(Some(123));
             for version in [
                 FIRST_FIVE_KEY_SPEC_VERSION,
+                2_01_01,
                 MIGRATION_SPEC_VERSION,
                 MIGRATION_SPEC_VERSION + 1,
             ] {
