@@ -59,7 +59,11 @@ pub trait WeightInfo {
 	fn on_initialize_proposals(p: u32, ) -> Weight;
 	fn on_initialize_settlement(p: u32) -> Weight;
 	fn on_initialize_settlement_blocked() -> Weight;
+	fn reconcile_legacy_spends(p: u32) -> Weight;
+	fn on_initialize_non_spend_unchanged() -> Weight;
+	fn on_initialize_non_spend_changed() -> Weight;
 	fn spend() -> Weight;
+	fn spend_first() -> Weight;
 	fn payout() -> Weight;
 	fn check_status() -> Weight;
 	fn void_spend() -> Weight;
@@ -73,9 +77,10 @@ pub trait WeightInfo {
 const BALANCE_PROOF: u64 = 511;
 const ACCOUNT_PROOF: u64 = 2603;
 const APPROVALS_PROOF: u64 = 897;
-// A next-key probe can visit the queried path and the adjacent path it finds;
-// charge each as a full map lookup (using the historical Spends proof charge).
-const PREFIX_PROOF: u64 = 2 * 3538;
+const INDEX_PROOF: u64 = 499;
+const SPEND_PROOF: u64 = 3538;
+// The separate Vara Multisigs next-key probe can visit two paths.
+const MULTISIG_PREFIX_PROOF: u64 = 2 * SPEND_PROOF;
 // CPU allowances reuse whole historical treasury operations of comparable size.
 const SPEND_REF_TIME: u64 = 14_842_000;
 const CHECK_STATUS_REF_TIME: u64 = 12_480_000;
@@ -86,24 +91,18 @@ fn charge(db: RuntimeDbWeight, ref_time: u64, proof: u64, reads: u64, writes: u6
 	Weight::from_parts(ref_time, proof).saturating_add(db.reads_writes(reads, writes))
 }
 
-pub(crate) fn non_spend_hook_weight(db: RuntimeDbWeight, pot_changed: bool) -> Weight {
-	// Include FRAME's shared trie overhead since this is not added to generated weight.
-	let pot_proof = 990 + ACCOUNT_PROOF + BALANCE_PROOF;
-	if pot_changed {
-		// Pot account, Deactivated, two inactive issuance mutations, total issuance,
-		// and System event bookkeeping (whose keys are already set/reset by block initialization).
-		charge(db, HOOK_REF_TIME, pot_proof + 2 * BALANCE_PROOF, 9, 5)
-	} else {
-		// Only the pot account and Deactivated are read.
-		charge(db, REMOVE_APPROVAL_REF_TIME, pot_proof, 2, 0)
-	}
+fn reconcile_legacy_spends_weight(db: RuntimeDbWeight, p: u32) -> Weight {
+	// OutstandingCommitments, SpendCount and the cursor; completion writes
+	// OutstandingCommitments and clears the cursor. Each probe is a direct read.
+	charge(db, SPEND_REF_TIME, 990 + BALANCE_PROOF + 2 * INDEX_PROOF, 3, 2)
+		.saturating_add(charge(db, CHECK_STATUS_REF_TIME, SPEND_PROOF, 1, 0).saturating_mul(p.into()))
 }
 
 fn hook_adjustment(db: RuntimeDbWeight, p: u32) -> Weight {
-	// Reserve read, treasury account, inactive and total issuance (not all
-	// included by the legacy benchmark whitelist), and the storage layer key.
+	// Reserve read, treasury account, inactive and total issuance (not all included
+	// by the legacy benchmark whitelist), storage layer key, and initialization marker.
 	// Budget one proposal proof in addition to both account proofs per approval.
-	charge(db, SPEND_REF_TIME, ACCOUNT_PROOF + 4 * BALANCE_PROOF, 6, 4)
+	charge(db, SPEND_REF_TIME + REMOVE_APPROVAL_REF_TIME, ACCOUNT_PROOF + 5 * BALANCE_PROOF, 7, 4)
 		.saturating_add(Weight::from_parts(0, 2583).saturating_mul(p.into()))
 }
 
@@ -114,14 +113,14 @@ fn hook_settlement_adjustment(db: RuntimeDbWeight) -> Weight {
 
 fn blocked_hook_weight(db: RuntimeDbWeight) -> Weight {
 	// Full hook up to the shortfall: account, Deactivated and issuance update,
-	// storage layer key, reserve and commitment; no approval or bounty walk.
-	charge(db, HOOK_REF_TIME, ACCOUNT_PROOF + 6 * BALANCE_PROOF, 10, 4)
+	// storage layer key, reserve, commitment and initialization check; no approval walk.
+	charge(db, HOOK_REF_TIME + REMOVE_APPROVAL_REF_TIME, ACCOUNT_PROOF + 7 * BALANCE_PROOF, 11, 4)
 }
 
 fn spend_adjustment(db: RuntimeDbWeight) -> Weight {
-	// Charge both possible paths: initial Spends prefix probe and, once
-	// enforced, a liquid pot read. The two balance markers are bounded.
-	charge(db, SPEND_REF_TIME, PREFIX_PROOF + ACCOUNT_PROOF + 2 * BALANCE_PROOF, 5, 1)
+	// Charge the fresh SpendCount read (its proof is already charged above),
+	// both balance markers, and the liquid pot read in the enforced path.
+	charge(db, SPEND_REF_TIME, ACCOUNT_PROOF + 2 * BALANCE_PROOF, 4, 1)
 }
 
 fn payout_adjustment(db: RuntimeDbWeight) -> Weight {
@@ -136,12 +135,12 @@ fn release_adjustment(db: RuntimeDbWeight) -> Weight {
 fn activation_weight(db: RuntimeDbWeight) -> Weight {
 	// Vara's guard checks a Proxies row with up to 32 definitions (pinned SDK
 	// proxy(p) execution/proof as a basis), Bonded, ClaimPermissions and both
-	// approval lists. It probes Multisigs and Spends. The reserved and liquid
-	// balance reads share an account proof; charge both treasury markers too.
+	// approval lists. It probes Multisigs; fresh activation also reads SpendCount.
+	// The reserved and liquid balance reads share an account proof.
 	let proxy_ref_time = 19_655_145 + 36_306 * 32;
-	let proof = 4706 + 3 * ACCOUNT_PROOF + 2 * APPROVALS_PROOF + 2 * PREFIX_PROOF
-		+ 2 * BALANCE_PROOF;
-	charge(db, SPEND_REF_TIME + proxy_ref_time + 3 * CHECK_STATUS_REF_TIME, proof, 13, 2)
+	let proof = 4706 + 3 * ACCOUNT_PROOF + 2 * APPROVALS_PROOF + MULTISIG_PREFIX_PROOF
+		+ INDEX_PROOF + 2 * BALANCE_PROOF;
+	charge(db, SPEND_REF_TIME + proxy_ref_time + 3 * CHECK_STATUS_REF_TIME, proof, 12, 2)
 }
 
 fn reserve_spend_adjustment(db: RuntimeDbWeight) -> Weight {
@@ -217,6 +216,17 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn on_initialize_settlement_blocked() -> Weight {
 		blocked_hook_weight(T::DbWeight::get())
 	}
+	fn reconcile_legacy_spends(p: u32) -> Weight {
+		reconcile_legacy_spends_weight(T::DbWeight::get(), p)
+	}
+	fn on_initialize_non_spend_unchanged() -> Weight {
+		// Include shared trie overhead for pot account, Deactivated and initialization marker.
+		charge(T::DbWeight::get(), 2 * REMOVE_APPROVAL_REF_TIME, 990 + ACCOUNT_PROOF + 2 * BALANCE_PROOF, 3, 0)
+	}
+	fn on_initialize_non_spend_changed() -> Weight {
+		// Also charge inactive and total issuance, plus System event bookkeeping.
+		charge(T::DbWeight::get(), HOOK_REF_TIME + REMOVE_APPROVAL_REF_TIME, 990 + ACCOUNT_PROOF + 4 * BALANCE_PROOF, 10, 5)
+	}
 	/// Storage: `AssetRate::ConversionRateToNative` (r:1 w:0)
 	/// Proof: `AssetRate::ConversionRateToNative` (`max_values`: None, `max_size`: Some(36), added: 2511, mode: `MaxEncodedLen`)
 	/// Storage: `Treasury::SpendCount` (r:1 w:1)
@@ -232,6 +242,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 			.saturating_add(spend_adjustment(T::DbWeight::get()))
+	}
+	fn spend_first() -> Weight {
+		Self::spend()
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)
@@ -347,6 +360,15 @@ impl WeightInfo for () {
 	fn on_initialize_settlement_blocked() -> Weight {
 		blocked_hook_weight(RocksDbWeight::get())
 	}
+	fn reconcile_legacy_spends(p: u32) -> Weight {
+		reconcile_legacy_spends_weight(RocksDbWeight::get(), p)
+	}
+	fn on_initialize_non_spend_unchanged() -> Weight {
+		charge(RocksDbWeight::get(), 2 * REMOVE_APPROVAL_REF_TIME, 990 + ACCOUNT_PROOF + 2 * BALANCE_PROOF, 3, 0)
+	}
+	fn on_initialize_non_spend_changed() -> Weight {
+		charge(RocksDbWeight::get(), HOOK_REF_TIME + REMOVE_APPROVAL_REF_TIME, 990 + ACCOUNT_PROOF + 4 * BALANCE_PROOF, 10, 5)
+	}
 	/// Storage: `AssetRate::ConversionRateToNative` (r:1 w:0)
 	/// Proof: `AssetRate::ConversionRateToNative` (`max_values`: None, `max_size`: Some(36), added: 2511, mode: `MaxEncodedLen`)
 	/// Storage: `Treasury::SpendCount` (r:1 w:1)
@@ -362,6 +384,9 @@ impl WeightInfo for () {
 			.saturating_add(RocksDbWeight::get().reads(2_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 			.saturating_add(spend_adjustment(RocksDbWeight::get()))
+	}
+	fn spend_first() -> Weight {
+		Self::spend()
 	}
 	/// Storage: `Treasury::Spends` (r:1 w:1)
 	/// Proof: `Treasury::Spends` (`max_values`: None, `max_size`: Some(73), added: 2548, mode: `MaxEncodedLen`)

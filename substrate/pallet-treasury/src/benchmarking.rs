@@ -154,10 +154,79 @@ mod benchmarks {
     }
 
     #[benchmark]
+    fn reconcile_legacy_spends(p: Linear<1, MAX_LEGACY_SPEND_PROBES>) {
+        T::SettlementPolicy::benchmark_prepare_activation();
+        SpendCount::<T, I>::put(p);
+        LegacySpendCursor::<T, I>::put(0);
+
+        #[block]
+        {
+            Treasury::<T, I>::reconcile_legacy_spends();
+        }
+
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(Zero::zero()));
+        assert!(!LegacySpendCursor::<T, I>::exists());
+    }
+
+    #[benchmark]
+    fn on_initialize_non_spend_unchanged() -> Result<(), BenchmarkError> {
+        let now = 1u32.into();
+        ensure!(now < T::SpendPeriod::get(), BenchmarkError::Skip);
+        setup_pot_account::<T, I>();
+        T::SettlementPolicy::benchmark_prepare_activation();
+        let pot = Treasury::<T, I>::pot();
+        T::Currency::deactivate(pot);
+        Deactivated::<T, I>::put(pot);
+        OutstandingCommitments::<T, I>::put(BalanceOf::<T, I>::zero());
+        frame_system::Pallet::<T>::set_block_number(now);
+        let event_count = frame_system::Pallet::<T>::event_count();
+
+        #[block]
+        {
+            Treasury::<T, I>::on_initialize(now);
+        }
+
+        assert_eq!(Deactivated::<T, I>::get(), pot);
+        assert_eq!(frame_system::Pallet::<T>::event_count(), event_count);
+        Ok(())
+    }
+
+    #[benchmark]
+    fn on_initialize_non_spend_changed() -> Result<(), BenchmarkError> {
+        let now = 1u32.into();
+        ensure!(now < T::SpendPeriod::get(), BenchmarkError::Skip);
+        setup_pot_account::<T, I>();
+        T::SettlementPolicy::benchmark_prepare_activation();
+        let pot = Treasury::<T, I>::pot();
+        let previous = pot / 2u32.into();
+        T::Currency::deactivate(previous);
+        Deactivated::<T, I>::put(previous);
+        OutstandingCommitments::<T, I>::put(BalanceOf::<T, I>::zero());
+        frame_system::Pallet::<T>::set_block_number(now);
+
+        #[block]
+        {
+            Treasury::<T, I>::on_initialize(now);
+        }
+
+        assert_eq!(Deactivated::<T, I>::get(), pot);
+        assert_last_event::<T, I>(
+            Event::UpdatedInactive {
+                reactivated: previous,
+                deactivated: pot,
+            }
+            .into(),
+        );
+        Ok(())
+    }
+
+    #[benchmark]
     fn on_initialize_proposals(
         p: Linear<0, { T::MaxApprovals::get() }>,
     ) -> Result<(), BenchmarkError> {
         setup_pot_account::<T, _>();
+        T::SettlementPolicy::benchmark_prepare_activation();
+        OutstandingCommitments::<T, I>::put(BalanceOf::<T, I>::zero());
         create_approved_proposals::<T, _>(p)?;
         let now = T::SpendPeriod::get();
         frame_system::Pallet::<T>::set_block_number(now);
@@ -274,6 +343,31 @@ mod benchmarks {
         assert_eq!(OutstandingCommitments::<T, I>::get(), Some(amount));
         assert_eq!(SettlementReserve::<T, I>::get(), Some(reserve));
         assert_last_event::<T, I>(Event::ReserveIncreased { amount, reserve }.into());
+        Ok(())
+    }
+
+    #[benchmark]
+    fn spend_first() -> Result<(), BenchmarkError> {
+        let origin =
+            T::SpendOrigin::try_successful_origin().map_err(|_| BenchmarkError::Weightless)?;
+        T::SettlementPolicy::benchmark_prepare_activation();
+        let native = proposal_amount::<T, I>();
+        let (asset, amount) =
+            T::SettlementPolicy::native_to_asset(native).ok_or("Missing native asset")?;
+        let beneficiary = T::BeneficiaryLookup::unlookup(spend_beneficiary::<T, I>());
+        assert!(!OutstandingCommitments::<T, I>::exists());
+
+        #[extrinsic_call]
+        spend(
+            origin as T::RuntimeOrigin,
+            Box::new(asset),
+            amount,
+            Box::new(beneficiary),
+            None,
+        );
+
+        assert_eq!(OutstandingCommitments::<T, I>::get(), Some(native));
+        assert!(Spends::<T, I>::contains_key(0));
         Ok(())
     }
 

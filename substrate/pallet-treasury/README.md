@@ -43,7 +43,9 @@ General spending/proposal protocol:
   funds to the reserve. This moves no funds and leaves unpaid commitments unchanged.
 
 Vara starts tracking unpaid native spends once all pre-upgrade `Spends` entries
-have been cleared. During the pilot, `spend` does not require liquid backing.
+have been cleared and the chain has verified their absence. This may take
+additional blocks after the last legacy spend is cleared. During the pilot,
+`spend` does not require liquid backing.
 After activation, `spend` and `payout` must leave enough transferable balance
 to cover all remaining commitments and the reserve. Legacy `spend_local`
 approvals can still queue without backing; periodic awards and bounties use

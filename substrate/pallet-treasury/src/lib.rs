@@ -80,7 +80,7 @@ use core::marker::PhantomData;
 
 extern crate alloc;
 
-use codec::{Decode, Encode, MaxEncodedLen};
+use codec::{Decode, DecodeAll, Encode, MaxEncodedLen};
 use frame_system::pallet_prelude::BlockNumberFor;
 use scale_info::TypeInfo;
 
@@ -93,7 +93,7 @@ use sp_runtime::{
 use frame_support::{
     dispatch::{DispatchResult, DispatchResultWithPostInfo},
     ensure, print,
-    storage::{unhashed::contains_prefixed_key, with_storage_layer, StoragePrefixedMap},
+    storage::{unhashed, with_storage_layer},
     traits::{
         tokens::Pay, Currency, ExistenceRequirement::KeepAlive, Get, Imbalance, OnUnbalanced,
         ReservableCurrency, StoredMap, WithdrawReasons,
@@ -239,6 +239,8 @@ pub struct SpendStatus<AssetKind, AssetBalance, Beneficiary, BlockNumber, Paymen
 /// Index of an approved treasury spend.
 pub type SpendIndex = u32;
 
+pub(crate) const MAX_LEGACY_SPEND_PROBES: SpendIndex = 16;
+
 // FRAME generates these patterns in its hooks and dispatch wrappers.
 #[allow(clippy::manual_inspect, clippy::useless_conversion)]
 #[frame_support::pallet]
@@ -372,6 +374,10 @@ pub mod pallet {
         >,
         OptionQuery,
     >;
+
+    /// Next spend index to check while establishing that pre-upgrade spends have drained.
+    #[pallet::storage]
+    pub(crate) type LegacySpendCursor<T, I = ()> = StorageValue<_, SpendIndex, ValueQuery>;
 
     /// Sum of unpaid native spends. Absent until an empty legacy spend map has been verified.
     #[pallet::storage]
@@ -523,7 +529,9 @@ pub mod pallet {
     impl<T: Config<I>, I: 'static> Hooks<BlockNumberFor<T>> for Pallet<T, I> {
         /// ## Complexity
         /// - `O(A)` where `A` is the number of approvals
+        /// - At most `MAX_LEGACY_SPEND_PROBES` direct lookups while initializing accounting.
         fn on_initialize(n: frame_system::pallet_prelude::BlockNumberFor<T>) -> Weight {
+            let reconciliation_weight = Self::reconcile_legacy_spends();
             let pot = Self::pot();
             let deactivated = Deactivated::<T, I>::get();
             let pot_changed = pot != deactivated;
@@ -538,11 +546,14 @@ pub mod pallet {
             }
 
             // The spend-period weights already cover the inactive issuance update.
-            if (n % T::SpendPeriod::get()).is_zero() {
+            let settlement_weight = if (n % T::SpendPeriod::get()).is_zero() {
                 Self::spend_funds()
+            } else if pot_changed {
+                T::WeightInfo::on_initialize_non_spend_changed()
             } else {
-                weights::non_spend_hook_weight(T::DbWeight::get(), pot_changed)
-            }
+                T::WeightInfo::on_initialize_non_spend_unchanged()
+            };
+            reconciliation_weight.saturating_add(settlement_weight)
         }
 
         #[cfg(feature = "try-runtime")]
@@ -701,7 +712,7 @@ pub mod pallet {
         ///
         /// Emits [`Event::AssetSpendApproved`] if successful.
         #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::spend())]
+        #[pallet::weight(T::WeightInfo::spend().max(T::WeightInfo::spend_first()))]
         pub fn spend(
             origin: OriginFor<T>,
             asset_kind: Box<T::AssetKind>,
@@ -1073,13 +1084,57 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
         SettlementReserve::<T, I>::exists()
     }
 
+    fn read_spend_boundary(key: &[u8]) -> Option<SpendIndex> {
+        match unhashed::get_raw(key) {
+            None => Some(0),
+            Some(raw) => SpendIndex::decode_all(&mut raw.as_slice()).ok(),
+        }
+    }
+
+    pub(crate) fn reconcile_legacy_spends() -> Weight {
+        if !T::SettlementPolicy::tracks_native_commitments() {
+            return Weight::zero();
+        }
+        if OutstandingCommitments::<T, I>::exists() {
+            return Weight::zero();
+        }
+
+        let (Some(count), Some(start)) = (
+            Self::read_spend_boundary(&SpendCount::<T, I>::hashed_key()),
+            Self::read_spend_boundary(&LegacySpendCursor::<T, I>::hashed_key()),
+        ) else {
+            return T::WeightInfo::reconcile_legacy_spends(0);
+        };
+
+        // SpendCount only grows, and no new key can be inserted below it. Checked
+        // absences stay absent, so bounded exact lookups suffice even with overlay deletions.
+        let limit = count.min(start.saturating_add(MAX_LEGACY_SPEND_PROBES));
+        let mut next = start;
+        let mut probes = 0;
+        while next < limit {
+            probes += 1;
+            // Inspect presence without decoding: a malformed legacy value still blocks.
+            if Spends::<T, I>::contains_key(next) {
+                break;
+            }
+            next += 1;
+        }
+        if next == count {
+            LegacySpendCursor::<T, I>::kill();
+            OutstandingCommitments::<T, I>::put(BalanceOf::<T, I>::zero());
+        } else if next != start {
+            LegacySpendCursor::<T, I>::put(next);
+        }
+        T::WeightInfo::reconcile_legacy_spends(probes)
+    }
+
     fn commitments_for_admission() -> Result<BalanceOf<T, I>, Error<T, I>> {
         if let Some(outstanding) = OutstandingCommitments::<T, I>::get() {
             return Ok(outstanding);
         }
-        // Probe one raw key; uninitialised state with any existing spend is drain-only.
+        // No index has ever been allocated on a fresh state.
         ensure!(
-            !contains_prefixed_key(&Spends::<T, I>::final_prefix()),
+            Self::read_spend_boundary(&SpendCount::<T, I>::hashed_key()) == Some(0),
             Error::<T, I>::LegacySpendsOutstanding
         );
         Ok(Zero::zero())
@@ -1346,21 +1401,22 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
     /// 3. Each entry in [`Spends`] must have `expire_at > valid_from`.
     /// 4. Once initialized, tracked commitments equal unpaid spends, and enforcement requires
     ///    initialized accounting.
+    /// 5. Keys and values use their canonical storage encoding, and any partially checked
+    ///    legacy indices are empty.
     #[cfg(any(feature = "try-runtime", test))]
     fn try_state_spends() -> Result<(), sp_runtime::TryRuntimeError> {
-        let current_spend_count = SpendCount::<T, I>::get();
-        ensure!(
-            current_spend_count as usize >= Spends::<T, I>::iter().count(),
-            "Actual number of spends exceeds `SpendCount`."
-        );
+        use frame_support::{
+            storage::PrefixIterator, StorageHasher, StoragePrefixedMap, Twox64Concat,
+        };
 
-        Spends::<T, I>::iter_keys().try_for_each(|spend_index| -> DispatchResult {
-            ensure!(
-				current_spend_count > spend_index,
-				"`SpendCount` should by strictly greater than any SpendIndex used as a key for `Spends`."
-			);
-            Ok(())
-        })?;
+        let current_spend_count = Self::read_spend_boundary(&SpendCount::<T, I>::hashed_key())
+            .ok_or("Invalid `SpendCount`.")?;
+        let cursor = Self::read_spend_boundary(&LegacySpendCursor::<T, I>::hashed_key())
+            .ok_or("Invalid `LegacySpendCursor`.")?;
+        ensure!(
+            cursor <= current_spend_count,
+            "`LegacySpendCursor` exceeds `SpendCount`."
+        );
 
         let outstanding = OutstandingCommitments::<T, I>::get();
         ensure!(
@@ -1368,7 +1424,35 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
             "Settlement is enforced without initialized commitment accounting."
         );
         let mut recomputed: BalanceOf<T, I> = Zero::zero();
-        for (_, spend) in Spends::<T, I>::iter() {
+        let prefix = Spends::<T, I>::final_prefix();
+        ensure!(!unhashed::exists(&prefix), "Noncanonical `Spends` key.");
+        let prefix = prefix.to_vec();
+        // Return decoding failures as iterator items rather than silently skipping them.
+        let records = PrefixIterator::<_, ()>::new(prefix.clone(), prefix, |key, mut value| {
+            let record = SpendIndex::decode_all(&mut key.get(8..).unwrap_or_default())
+                .ok()
+                .filter(|index| Twox64Concat::hash(&index.to_le_bytes()) == key)
+                .ok_or("Noncanonical `Spends` key.")
+                .and_then(|index| {
+                    SpendStatus::<
+                        T::AssetKind,
+                        AssetBalanceOf<T, I>,
+                        T::Beneficiary,
+                        BlockNumberFor<T>,
+                        <T::Paymaster as Pay>::Id,
+                    >::decode_all(&mut value)
+                    .map(|spend| (index, spend))
+                    .map_err(|_| "Invalid `Spends` value.")
+                });
+            Ok(record)
+        });
+        let mut count = 0;
+        let mut indices_in_range = true;
+        for record in records {
+            let (index, spend) = record?;
+            count += 1;
+            indices_in_range &= index < current_spend_count;
+            ensure!(index >= cursor, "Spend exists below `LegacySpendCursor`.");
             ensure!(
                 spend.valid_from < spend.expire_at,
                 "Spend cannot expire before it becomes valid."
@@ -1382,6 +1466,14 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
                 }
             }
         }
+        ensure!(
+            current_spend_count as usize >= count,
+            "Actual number of spends exceeds `SpendCount`."
+        );
+        ensure!(
+            indices_in_range,
+            "`SpendCount` should by strictly greater than any SpendIndex used as a key for `Spends`."
+        );
         ensure!(
             outstanding.is_none() || outstanding == Some(recomputed),
             "Outstanding commitments differ from unpaid native spends."

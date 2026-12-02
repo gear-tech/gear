@@ -1115,6 +1115,8 @@ fn legacy_claims_drain_before_native_accounting_begins() {
         set_status(get_payment_id(0).unwrap(), PaymentStatus::Success);
         assert_ok!(Treasury::check_status(signed, 0));
         assert_eq!(paid(6, 1), 1);
+        System::set_block_number(3);
+        Treasury::on_initialize(3);
 
         assert_ok!(approve_native());
         assert_eq!(OutstandingCommitments::<Test>::get(), Some(2));
@@ -1161,8 +1163,98 @@ fn pending_legacy_native_spend_drains_without_commitment_accounting() {
         assert_ok!(Treasury::check_status(signed, 0));
         assert!(!Spends::<Test>::contains_key(0));
         assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        System::set_block_number(3);
+        Treasury::on_initialize(3);
         assert_ok!(approve_native());
         assert_eq!(OutstandingCommitments::<Test>::get(), Some(1));
+    });
+}
+
+#[test]
+fn sparse_legacy_spends_drain_before_first_admission() {
+    let mut ext = ExtBuilder::default().build();
+    let last = MAX_LEGACY_SPEND_PROBES * 2 + 1;
+    ext.execute_with(|| {
+        for _ in 0..=last {
+            assert_ok!(Treasury::spend(
+                RuntimeOrigin::root(),
+                Box::new(1),
+                1,
+                Box::new(6),
+                None
+            ));
+        }
+    });
+    ext.commit_all().unwrap();
+    ext.execute_with(|| {
+        let root = RuntimeOrigin::root();
+        for index in 0..last {
+            assert_ok!(Treasury::void_spend(root.clone(), index));
+        }
+        enable_native_settlement();
+        let approve =
+            || Treasury::spend(root.clone(), Box::new(NATIVE_ASSET), 1, Box::new(6), None);
+        let initialize = |n| {
+            System::set_block_number(n);
+            Treasury::on_initialize(n);
+        };
+        for n in [3, 5, 7] {
+            initialize(n);
+            assert_noop!(approve(), Error::<Test>::LegacySpendsOutstanding);
+        }
+        assert_noop!(
+            Treasury::activate_settlement_policy(root.clone(), 1),
+            Error::<Test>::LegacySpendsOutstanding
+        );
+
+        assert_ok!(Treasury::void_spend(root.clone(), last));
+        assert_noop!(approve(), Error::<Test>::LegacySpendsOutstanding);
+        initialize(9);
+        assert_ok!(approve());
+        assert_eq!(OutstandingCommitments::<Test>::get(), Some(1));
+        assert!(Spends::<Test>::contains_key(last + 1));
+        assert_ok!(Treasury::do_try_state());
+    });
+}
+
+#[test]
+fn malformed_legacy_spend_blocks_accounting_at_its_index() {
+    ExtBuilder::default().build().execute_with(|| {
+        enable_native_settlement();
+        SpendCount::<Test>::put(1);
+        let key = Spends::<Test>::hashed_key_for(0);
+        sp_io::storage::set(&key, &[]);
+        Treasury::on_initialize(1);
+        assert_noop!(
+            Treasury::activate_settlement_policy(RuntimeOrigin::root(), 1),
+            Error::<Test>::LegacySpendsOutstanding
+        );
+        assert_eq!(OutstandingCommitments::<Test>::get(), None);
+        assert_eq!(
+            Treasury::do_try_state(),
+            Err("Invalid `Spends` value.".into())
+        );
+    });
+}
+
+#[test]
+fn try_state_rejects_noncanonical_spend_keys() {
+    ExtBuilder::default().build().execute_with(|| {
+        assert_ok!(Treasury::spend(
+            RuntimeOrigin::root(),
+            Box::new(1),
+            1,
+            Box::new(6),
+            None
+        ));
+        let spend = Spends::<Test>::take(0).unwrap();
+        let mut key = Spends::<Test>::hashed_key_for(0);
+        key[32] ^= 1;
+        sp_io::storage::set(&key, &spend.encode());
+        assert_eq!(
+            Treasury::do_try_state(),
+            Err("Noncanonical `Spends` key.".into())
+        );
     });
 }
 
