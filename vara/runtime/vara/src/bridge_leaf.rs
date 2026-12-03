@@ -246,7 +246,7 @@ mod tests {
         bound_ext().execute_with(|| {
             assert_ok!(GearEthBridge::unpause(crate::RuntimeOrigin::root()));
             crate::session_history::ActiveSessionKeys::mutate(|keys| {
-                keys[0].1.beefy = crate::migrations::placeholder_beefy_key(&keys[0].0);
+                keys[0].1.beefy = crate::beefy_activation::placeholder_beefy_key(&keys[0].0);
             });
             assert!(MessageReadiness::get());
             assert!(!BridgeReadiness::get());

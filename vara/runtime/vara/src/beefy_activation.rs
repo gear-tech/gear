@@ -11,6 +11,14 @@ use parity_scale_codec::DecodeAll;
 use sp_runtime::traits::Convert;
 use sp_std::collections::btree_set::BTreeSet;
 
+/// Migrated placeholders are not validator registrations and cannot count toward quorum.
+pub(crate) fn placeholder_beefy_key(validator: &AccountId) -> BeefyId {
+    let mut bytes = [0u8; 33];
+    bytes[0] = 0x02;
+    bytes[1..].copy_from_slice(&sp_io::hashing::keccak_256(validator.as_ref()));
+    BeefyId::from(sp_core::ecdsa::Public::from(bytes))
+}
+
 /// Validate the full committee and return its SDK-compatible commitment.
 fn valid_set(keys: &[(AccountId, SessionKeys)], authorities: &[BeefyId]) -> Option<sp_core::H256> {
     if keys.is_empty() || keys.len() != authorities.len() {
@@ -37,7 +45,7 @@ fn valid_set(keys: &[(AccountId, SessionKeys)], authorities: &[BeefyId]) -> Opti
             let leaf = <Runtime as pallet_beefy_mmr::Config>::BeefyAuthorityToMerkleLeaf::convert(
                 key.clone(),
             );
-            if key != &crate::migrations::placeholder_beefy_key(validator) {
+            if key != &placeholder_beefy_key(validator) {
                 valid &= !leaf.is_empty();
                 registered += usize::from(!leaf.is_empty());
             }
@@ -251,7 +259,7 @@ mod tests {
                 keys.beefy = if index < registered {
                     ecdsa::Pair::from_seed(&seed).public().into()
                 } else {
-                    crate::migrations::placeholder_beefy_key(&owner)
+                    placeholder_beefy_key(&owner)
                 };
                 (owner, keys)
             })
@@ -344,7 +352,7 @@ mod tests {
             let foreign = (100u32..200)
                 .map(|index| {
                     let owner = AccountId::new(sp_core::hashing::blake2_256(&index.to_le_bytes()));
-                    crate::migrations::placeholder_beefy_key(&owner)
+                    placeholder_beefy_key(&owner)
                 })
                 .find(|key| ecdsa::Public::from(key.clone()).to_eth_address().is_err())
                 .unwrap();
@@ -435,7 +443,7 @@ mod tests {
                     let mut authority =
                         genesis_config_presets::authority_keys_from_seed(&format!("Quorum{index}"));
                     if index >= registered {
-                        authority.6 = crate::migrations::placeholder_beefy_key(&authority.0);
+                        authority.6 = placeholder_beefy_key(&authority.0);
                     }
                     authority
                 })
@@ -977,14 +985,14 @@ mod tests {
             let owner = (0u32..100)
                 .map(|index| AccountId::new(sp_core::hashing::blake2_256(&index.to_le_bytes())))
                 .find(|owner| {
-                    ecdsa::Public::from(crate::migrations::placeholder_beefy_key(owner))
+                    ecdsa::Public::from(placeholder_beefy_key(owner))
                         .to_eth_address()
                         .is_ok()
                 })
                 .unwrap();
             let mut bad = active.clone();
             bad[0].0 = owner;
-            bad[0].1.beefy = crate::migrations::placeholder_beefy_key(&bad[0].0);
+            bad[0].1.beefy = placeholder_beefy_key(&bad[0].0);
             assert!(
                 ecdsa::Public::from(bad[0].1.beefy.clone())
                     .to_eth_address()
@@ -1029,7 +1037,7 @@ mod tests {
             install_committees(&active, &queued);
             let unknown = AccountId::new([7; 32]);
             let mut stale = active[0].1.clone();
-            stale.beefy = crate::migrations::placeholder_beefy_key(&unknown);
+            stale.beefy = placeholder_beefy_key(&unknown);
             pallet_session::NextKeys::<Runtime>::insert(&unknown, stale);
             // Dormant registrations, even unusable ones, are not either actual committee.
             assert!(ready(crate::MaxActiveValidators::get()));

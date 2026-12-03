@@ -26,17 +26,16 @@ pub(crate) type ActiveSessionKeys =
 #[frame_support::storage_alias]
 pub(crate) type LegacySessionRoots = StorageMap<Historical, Twox64Concat, u32, HistoricalRoot>;
 
-fn entries<'a>(
-    keys: &'a [(AccountId, SessionKeys)],
+fn entries(
+    keys: &[(AccountId, SessionKeys)],
     era: Option<u32>,
-    key_ids: &'static [KeyTypeId],
-) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'a {
+) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
     era.into_iter().flat_map(move |era| {
         keys.iter()
             .enumerate()
             .flat_map(move |(index, (account, keys))| {
                 let index = index as u32;
-                key_ids
+                SessionKeys::key_ids()
                     .iter()
                     .map(move |kind| ((*kind, keys.get_raw(*kind)).encode(), index.encode()))
                     .chain(core::iter::once_with(move || {
@@ -50,17 +49,9 @@ fn entries<'a>(
 }
 
 pub(crate) fn root(keys: &[(AccountId, SessionKeys)], era: Option<u32>) -> HistoricalRoot {
-    root_with_key_ids(keys, era, SessionKeys::key_ids())
-}
-
-pub(crate) fn root_with_key_ids(
-    keys: &[(AccountId, SessionKeys)],
-    era: Option<u32>,
-    key_ids: &'static [KeyTypeId],
-) -> HistoricalRoot {
     (
         // Avoid a monolithic SCALE host-call buffer for large exposure histories.
-        LayoutV0::<BlakeTwo256>::trie_root(entries(keys, era, key_ids)),
+        LayoutV0::<BlakeTwo256>::trie_root(entries(keys, era)),
         if era.is_some() { keys.len() as u32 } else { 0 },
     )
 }
@@ -117,11 +108,7 @@ impl<D: AsRef<[u8]>> KeyOwnerProofSystem<(KeyTypeId, D)> for SessionKeyOwnerProo
         let session = Session::current_index();
         let (expected_root, validator_count) = Historical::historical_root(session)?;
         let keys = ActiveSessionKeys::get();
-        let entries = entries(
-            &keys,
-            Staking::active_era().map(|era| era.index),
-            SessionKeys::key_ids(),
-        );
+        let entries = entries(&keys, Staking::active_era().map(|era| era.index));
         let mut db = MemoryDB::<BlakeTwo256>::default();
         let mut root = Default::default();
         {

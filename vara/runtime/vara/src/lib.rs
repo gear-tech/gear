@@ -433,9 +433,6 @@ impl pallet_transaction_payment::Config for Runtime {
 }
 
 // **IMPORTANT**: update this value with care, GearEthBridge is sensitive to this.
-//
-// Adding BEEFY changes the stored NextKeys/QueuedKeys encoding from four keys to five.
-// Run migrations::MigrateSessionKeys in the same upgrade or existing keys cannot decode.
 impl_opaque_keys! {
     pub struct SessionKeys {
         pub babe: Babe,
