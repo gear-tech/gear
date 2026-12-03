@@ -8,32 +8,26 @@
 //! Storage-root recalculation is reported separately by the CLI. Keep verification
 //! enabled. Release calibration uses Wasm, --steps 50 --repeat 20
 //! on reference hardware, not wall-clock assertions in unit tests.
-//! Owner/exposure ranges below are samples, NOT protocol bounds. Migration walks
-//! EVERY legacy NextKeys/KeyOwner record, including permissionless standby owners.
 //! Session on_initialize already reserves max_block; do not add these measurements
 //! to that reservation. Upstream base weights and conservative allowances stay intact.
 
 extern crate alloc;
 
 use crate::{
-    AccountId, AuthorityDiscovery, Babe, Beefy, GearEthBridge, Grandpa, ImOnline, Runtime,
-    RuntimeOrigin, Session, SessionKeys, Staking, System,
-    migrations::{MigrateSessionKeys, SessionKeysOld, placeholder_beefy_key},
+    AccountId, Beefy, GearEthBridge, Runtime, RuntimeOrigin, Session, SessionKeys, Staking, System,
+    beefy_activation::placeholder_beefy_key,
     pallet_session_historical,
-    session_history::{self, ActiveSessionKeys, HistoricalRoot, LegacySessionRoots},
+    session_history::{self, ActiveSessionKeys, LegacySessionRoots},
 };
 use frame_benchmarking::benchmarks;
 use frame_support::{
     assert_ok,
-    traits::{
-        Currency, Get, KeyOwnerProofSystem, OnInitialize, OnRuntimeUpgrade, OneSessionHandler,
-    },
+    traits::{Currency, Get, KeyOwnerProofSystem, OnInitialize, OneSessionHandler},
 };
 use parity_scale_codec::Encode;
 use sp_core::{H160, H256};
-use sp_runtime::traits::{BlakeTwo256, OpaqueKeys};
+use sp_runtime::traits::OpaqueKeys;
 use sp_std::{marker::PhantomData, prelude::*};
-use sp_trie::{LayoutV0, TrieConfiguration};
 
 // Like frame_system_benchmarking::Pallet: a benchmark adapter only. No call index,
 // runtime metadata, genesis configuration, or production storage is introduced.
@@ -45,13 +39,14 @@ fn account(index: u32) -> AccountId {
     frame_benchmarking::account("beefy-validator", index, 0)
 }
 
-fn old_keys(index: u32) -> SessionKeysOld {
+fn placeholder_keys(owner: &AccountId, index: u32) -> SessionKeys {
     let bytes = sp_io::hashing::blake2_256(&(b"beefy-benchmark", index).encode());
-    SessionKeysOld {
+    SessionKeys {
         babe: sp_core::sr25519::Public::from_raw(bytes).into(),
         grandpa: sp_core::ed25519::Public::from_raw(bytes).into(),
         im_online: sp_core::sr25519::Public::from_raw(bytes).into(),
         authority_discovery: sp_core::sr25519::Public::from_raw(bytes).into(),
+        beefy: placeholder_beefy_key(owner),
     }
 }
 
@@ -65,16 +60,6 @@ fn keys(owner: &AccountId, index: u32) -> (SessionKeys, Vec<u8>) {
         Some(alloc::format!("{seed:#x}").into_bytes()),
     );
     (generated.keys, generated.proof.encode())
-}
-
-fn with_beefy(old: SessionKeysOld, beefy: crate::BeefyId) -> SessionKeys {
-    SessionKeys {
-        babe: old.babe,
-        grandpa: old.grandpa,
-        im_online: old.im_online,
-        authority_discovery: old.authority_discovery,
-        beefy,
-    }
 }
 
 fn reset_registry() {
@@ -169,25 +154,6 @@ fn history_fixture(n: u32, e: u32) -> Vec<(AccountId, SessionKeys)> {
     pallet_session::CurrentIndex::<Runtime>::put(17);
     pallet_session::QueuedKeys::<Runtime>::put(&entries);
     entries
-}
-
-fn legacy_root(entries: &[(AccountId, SessionKeysOld)]) -> HistoricalRoot {
-    let values = entries.iter().enumerate().flat_map(|(i, (owner, keys))| {
-        let index = i as u32;
-        SessionKeysOld::key_ids()
-            .iter()
-            .map(move |kind| ((*kind, keys.get_raw(*kind)).encode(), index.encode()))
-            .chain(core::iter::once_with(move || {
-                (
-                    index.encode(),
-                    (owner, Staking::eras_stakers(0, owner)).encode(),
-                )
-            }))
-    });
-    (
-        LayoutV0::<BlakeTwo256>::trie_root(values),
-        entries.len() as u32,
-    )
 }
 
 fn consensus_fixture(current_count: u32, next_count: u32) -> Vec<(AccountId, SessionKeys)> {
@@ -303,7 +269,7 @@ benchmarks! {
     rotate_legacy_keys {
         let (owner, controller, keys, proof) = registration_fixture();
         let submitted = keys.clone();
-        let previous = with_beefy(old_keys(1), placeholder_beefy_key(&owner));
+        let previous = placeholder_keys(&owner, 1);
         seed_registration(&owner, &previous);
     }: {
         Session::set_keys(RuntimeOrigin::signed(controller), submitted, proof)?;
@@ -351,7 +317,7 @@ benchmarks! {
 
     purge_legacy_keys {
         let (owner, controller, _, _) = registration_fixture();
-        let keys = with_beefy(old_keys(1), placeholder_beefy_key(&owner));
+        let keys = placeholder_keys(&owner, 1);
         seed_registration(&owner, &keys);
     }: {
         Session::purge_keys(RuntimeOrigin::signed(controller))?;
@@ -464,70 +430,6 @@ benchmarks! {
         let key = entries[0].1.beefy.clone();
         let proof = session_history::SessionKeyOwnerProof::prove((sp_consensus_beefy::KEY_TYPE, key.clone())).expect("committed owner");
         assert_eq!(session_history::SessionKeyOwnerProof::check_proof((sp_consensus_beefy::KEY_TYPE, key), proof), Some((entries[0].0.clone(), Staking::eras_stakers(0, &entries[0].0))));
-    }
-
-    migrate_session_keys {
-        // Registered owners are unbounded; actual committees are supported through 1000.
-        let n in 1 .. 10000;
-        let e in 0 .. 1024;
-        reset_registry();
-        frame_system::LastRuntimeUpgrade::<Runtime>::put(frame_system::LastRuntimeUpgradeInfo {
-            spec_version: 11000.into(), spec_name: crate::VERSION.spec_name.clone(),
-        });
-        pallet_beefy::GenesisBlock::<Runtime>::kill();
-        let legacy = (0..n).map(|i| (account(i), old_keys(i))).collect::<Vec<_>>();
-        for (owner, keys) in &legacy {
-            frame_support::storage::unhashed::put(&pallet_session::NextKeys::<Runtime>::hashed_key_for(owner), keys);
-            for kind in SessionKeysOld::key_ids() {
-                pallet_session::KeyOwner::<Runtime>::insert((*kind, keys.get_raw(*kind).to_vec()), owner);
-            }
-        }
-        let validators = n.min(crate::MaxActiveValidators::get()) as usize;
-        let active = &legacy[..validators];
-        let queued = &legacy[legacy.len() - validators..];
-        frame_support::storage::unhashed::put(&pallet_session::QueuedKeys::<Runtime>::hashed_key(), queued);
-        // Seed actual four-key active handlers, preserving potentially different queued keys.
-        for (pallet, item) in [(b"Babe".as_slice(), b"Authorities".as_slice()), (b"Grandpa", b"Authorities"), (b"ImOnline", b"Keys"), (b"AuthorityDiscovery", b"Keys")] {
-            sp_io::storage::clear(&frame_support::storage::storage_prefix(pallet, item));
-        }
-        <(Babe, Grandpa, ImOnline, AuthorityDiscovery) as pallet_session::SessionHandler<AccountId>>::on_genesis_session(active);
-        pallet_session::Validators::<Runtime>::put(active.iter().map(|(owner, _)| owner.clone()).collect::<Vec<_>>());
-        pallet_session::CurrentIndex::<Runtime>::put(17);
-        let current = active.iter().map(|(owner, keys)| (owner.clone(), with_beefy(keys.clone(), placeholder_beefy_key(owner)))).collect::<Vec<_>>();
-        let future = queued.iter().map(|(owner, keys)| (owner.clone(), with_beefy(keys.clone(), placeholder_beefy_key(owner)))).collect::<Vec<_>>();
-        exposure_fixture(&current, e);
-        exposure_fixture(&future, e);
-        let old_current = legacy_root(active);
-        let old_future = legacy_root(queued);
-        pallet_session_historical::HistoricalSessions::<Runtime>::insert(17, old_current);
-        pallet_session_historical::HistoricalSessions::<Runtime>::insert(18, old_future);
-        pallet_session_historical::StoredRange::<Runtime>::put((17, 19));
-        let expected_current = session_history::root(&current, Some(0));
-        let expected_future = session_history::root(&future, Some(0));
-        let consumed;
-    }: {
-        consumed = MigrateSessionKeys::on_runtime_upgrade();
-    } verify {
-        let storage_floor = <Runtime as frame_system::Config>::DbWeight::get().reads_writes(u64::from(n) * 6, u64::from(n) * 6);
-        assert!(consumed.ref_time() >= storage_floor.ref_time(), "migration weight must scale with all registered owners");
-        assert_eq!(pallet_session::NextKeys::<Runtime>::iter().count(), n as usize);
-        assert_eq!(pallet_session::KeyOwner::<Runtime>::iter().count(), n as usize * 5);
-        assert_eq!(ActiveSessionKeys::get(), current);
-        assert_eq!(pallet_session::QueuedKeys::<Runtime>::get(), future);
-        assert_eq!(LegacySessionRoots::get(17), Some(old_current));
-        assert_eq!(LegacySessionRoots::get(18), Some(old_future));
-        assert_eq!(pallet_session_historical::HistoricalSessions::<Runtime>::get(17), Some(expected_current));
-        assert_eq!(pallet_session_historical::HistoricalSessions::<Runtime>::get(18), Some(expected_future));
-        assert_eq!(pallet_beefy::GenesisBlock::<Runtime>::get(), None);
-        for (owner, old) in &legacy {
-            let modern = pallet_session::NextKeys::<Runtime>::get(owner).unwrap();
-            assert_eq!(modern.beefy, placeholder_beefy_key(owner));
-            for kind in SessionKeysOld::key_ids() {
-                assert_eq!(modern.get_raw(*kind), old.get_raw(*kind));
-                assert_eq!(Session::key_owner(*kind, old.get_raw(*kind)), Some(owner.clone()));
-            }
-            assert_eq!(Session::key_owner(sp_consensus_beefy::KEY_TYPE, modern.get_raw(sp_consensus_beefy::KEY_TYPE)), Some(owner.clone()));
-        }
     }
 
     impl_benchmark_test_suite!(Pallet, test_externalities(), Runtime);

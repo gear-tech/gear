@@ -1,5 +1,7 @@
 # v2.1.1 mainnet rollout: coordinator runbook
 
+This runbook applies to [v2.1.1](https://github.com/gear-tech/gear/tree/v2.1.1). A chain still using four session keys must complete that upgrade before installing v2.2.0; v2.2.0 does not convert four-key state.
+
 This is the mainnet coordinator checklist and handover contract for native BEEFY/MMR replacing the **Gear-to-Ethereum consensus/root proof path**. It does not replace Ethereum-to-Gear checkpoint/light-client programs, Ethereum event verification, token accounting, governance or application relayers. Retain those components until their own verified cutover. This document is not transaction or asset-movement authorization. Detailed commands are in the [mainnet operator runbook](beefy-deployment.md#mainnet-operator-runbook).
 
 **Node installation, runtime upgrade, source BEEFY activation and Ethereum bridge cutover are four independent actions.** In particular, source BEEFY activation does not require an Ethereum deployment, destination binding or bridge-sized desired committee. Legacy GRANDPA traffic remains operational until its separate approved pause/drain/cutover.

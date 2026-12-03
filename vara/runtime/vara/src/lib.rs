@@ -167,7 +167,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: create_runtime_str!("vara"),
     impl_name: create_runtime_str!("vara"),
 
-    spec_version: 2_01_01,
+    spec_version: 2_02_00,
 
     apis: RUNTIME_API_VERSIONS,
     authoring_version: 1,
@@ -183,7 +183,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: create_runtime_str!("vara-testnet"),
     impl_name: create_runtime_str!("vara-testnet"),
 
-    spec_version: 2_01_01,
+    spec_version: 2_02_00,
 
     apis: RUNTIME_API_VERSIONS,
     authoring_version: 1,
@@ -433,9 +433,6 @@ impl pallet_transaction_payment::Config for Runtime {
 }
 
 // **IMPORTANT**: update this value with care, GearEthBridge is sensitive to this.
-//
-// Adding BEEFY changes the stored NextKeys/QueuedKeys encoding from four keys to five.
-// Run migrations::MigrateSessionKeys in the same upgrade or existing keys cannot decode.
 impl_opaque_keys! {
     pub struct SessionKeys {
         pub babe: Babe,
