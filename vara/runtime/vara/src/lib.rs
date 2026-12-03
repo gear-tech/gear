@@ -22,10 +22,12 @@ use frame_election_provider_support::{
     bounds::ElectionBoundsBuilder, onchain,
 };
 use frame_support::{
-    dispatch::DispatchInfo,
+    dispatch::{DispatchInfo, DispatchResult},
+    ensure,
     pallet_prelude::{
         InvalidTransaction, TransactionLongevity, TransactionValidityError, ValidTransaction,
     },
+    traits::tokens::{Fortitude::Polite, Pay, PaymentStatus, Preservation::Preserve, fungible},
     weights::ConstantMultiplier,
 };
 use frame_system::{
@@ -917,6 +919,119 @@ parameter_types! {
     pub const MaxBalance: Balance = Balance::max_value();
 }
 
+pub struct TreasuryPaymaster;
+
+impl Pay for TreasuryPaymaster {
+    type Balance = Balance;
+    type Beneficiary = AccountId;
+    type AssetKind = ();
+    type Id = ();
+    type Error = sp_runtime::DispatchError;
+
+    fn pay(who: &AccountId, _: (), amount: Balance) -> Result<(), Self::Error> {
+        <Balances as fungible::Mutate<_>>::transfer(
+            &Treasury::account_id(),
+            who,
+            amount,
+            Preserve,
+        )?;
+        Ok(())
+    }
+
+    fn check_payment(_: ()) -> PaymentStatus {
+        PaymentStatus::Success
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn ensure_successful(_: &AccountId, _: (), amount: Balance) {
+        <Balances as fungible::Mutate<_>>::mint_into(
+            &Treasury::account_id(),
+            amount.saturating_add(EXISTENTIAL_DEPOSIT),
+        )
+        .expect("benchmark treasury funding must fit");
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn ensure_concluded(_: ()) {}
+}
+
+pub struct TreasurySettlementPolicy;
+
+impl pallet_treasury::SettlementPolicy<Runtime> for TreasurySettlementPolicy {
+    fn tracks_native_commitments() -> bool {
+        true
+    }
+
+    fn liquid_balance() -> Balance {
+        let treasury = Treasury::account_id();
+        <Balances as fungible::Inspect<_>>::reducible_balance(&treasury, Preserve, Polite)
+    }
+
+    fn asset_to_native(_: &(), amount: Balance) -> Option<Balance> {
+        Some(amount)
+    }
+
+    fn native_to_asset(amount: Balance) -> Option<((), Balance)> {
+        Some(((), amount))
+    }
+
+    fn ensure_can_activate() -> DispatchResult {
+        use pallet_nomination_pools::ClaimPermission;
+        use pallet_treasury::Error;
+
+        let treasury = Treasury::account_id();
+        let (proxies, deposit) = pallet_proxy::Proxies::<Runtime>::get(&treasury);
+        // These proxies cannot debit Treasury's liquid balance once enforcement is enabled.
+        ensure!(
+            proxies.iter().all(|proxy| {
+                matches!(
+                    proxy.proxy_type,
+                    ProxyType::TreasuryPoolOperator
+                        | ProxyType::TreasuryPoolWithdraw
+                        | ProxyType::CancelProxy
+                )
+            }) && !pallet_staking::Bonded::<Runtime>::contains_key(&treasury)
+                && !matches!(
+                    pallet_nomination_pools::ClaimPermissions::<Runtime>::get(&treasury),
+                    ClaimPermission::PermissionlessCompound | ClaimPermission::PermissionlessAll
+                ),
+            Error::<Runtime>::SettlementPolicyUnavailable,
+        );
+        ensure!(
+            pallet_treasury::Approvals::<Runtime>::get().is_empty()
+                && pallet_bounties::BountyApprovals::<Runtime>::get().is_empty(),
+            Error::<Runtime>::LegacySpendsOutstanding,
+        );
+        // Pending multisigs reserve funds on their depositor; only proxy deposits may remain.
+        ensure!(
+            Balances::reserved_balance(&treasury) == deposit,
+            Error::<Runtime>::SettlementPolicyUnavailable,
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "runtime-benchmarks")]
+    fn benchmark_prepare_activation() {
+        let treasury = Treasury::account_id();
+        let max = <Runtime as pallet_proxy::Config>::MaxProxies::get();
+        <Balances as fungible::Mutate<_>>::mint_into(
+            &treasury,
+            ProxyDepositBase::get() + ProxyDepositFactor::get() * Balance::from(max),
+        )
+        .expect("benchmark proxy deposits must fit");
+        for i in 0..max {
+            let delegate: AccountId = frame_benchmarking::account("treasury-proxy", i, 0);
+            Proxy::add_proxy(
+                RuntimeOrigin::signed(treasury.clone()),
+                delegate.into(),
+                ProxyType::TreasuryPoolOperator,
+                0,
+            )
+            .expect("benchmark proxy registration must fit");
+        }
+    }
+}
+
 impl pallet_treasury::Config for Runtime {
     type PalletId = TreasuryPalletId;
     type Currency = Balances;
@@ -932,9 +1047,10 @@ impl pallet_treasury::Config for Runtime {
     type AssetKind = ();
     type Beneficiary = Self::AccountId;
     type BeneficiaryLookup = IdentityLookup<Self::Beneficiary>;
-    type Paymaster = PayFromAccount<Balances, TreasuryAccount>;
+    type Paymaster = TreasuryPaymaster;
     type BalanceConverter = UnityAssetBalanceConversion;
     type PayoutPeriod = PayoutSpendPeriod;
+    type SettlementPolicy = TreasurySettlementPolicy;
 }
 
 parameter_types! {
@@ -1164,7 +1280,9 @@ impl InstanceFilter<RuntimeCall> for ProxyType {
                     return false;
                 };
                 match (self, call) {
-                    (ProxyType::TreasuryPoolOperator, Call::bond_extra { .. }) => true,
+                    (ProxyType::TreasuryPoolOperator, Call::bond_extra { .. }) => {
+                        !Treasury::settlement_enforced()
+                    }
                     (ProxyType::TreasuryPoolOperator, Call::unbond { member_account, .. })
                     | (_, Call::withdraw_unbonded { member_account, .. }) => {
                         <Runtime as frame_system::Config>::Lookup::lookup(member_account.clone())
@@ -1195,6 +1313,8 @@ impl pallet_proxy::Config for Runtime {
     type ProxyDepositBase = ProxyDepositBase;
     type ProxyDepositFactor = ProxyDepositFactor;
     type MaxProxies = ConstU32<32>;
+    // SDK proxy execution weights include SafeMode and TxPause reads, neither configured here.
+    // Those bounds cover the settlement-reserve read in the TreasuryPoolOperator filter.
     type WeightInfo = pallet_proxy::weights::SubstrateWeight<Runtime>;
     type MaxPending = ConstU32<32>;
     type CallHasher = BlakeTwo256;
@@ -1881,6 +2001,7 @@ mod benches {
         [frame_system, SystemBench::<Runtime>]
         [pallet_balances, Balances]
         [pallet_timestamp, Timestamp]
+        [pallet_treasury, Treasury]
         [pallet_utility, Utility]
         [pallet_mmr, Mmr]
         [pallet_beefy_mmr, MmrLeaf]

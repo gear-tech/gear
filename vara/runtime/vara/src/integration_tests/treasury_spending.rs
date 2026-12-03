@@ -9,7 +9,8 @@ use frame_support::traits::{
 };
 use pallet_bounties::{BountyApprovals, BountyStatus, Call as BountyCall};
 use pallet_treasury::{
-    Call as TreasuryCall, Error as TreasuryError, Event as TreasuryEvent, Spends,
+    Call as TreasuryCall, Error as TreasuryError, Event as TreasuryEvent, OutstandingCommitments,
+    SettlementReserve, Spends,
 };
 use pallet_utility::{Call as UtilityCall, Event as UtilityEvent};
 use sp_runtime::{DispatchError, DispatchResult, MultiAddress, traits::Hash as _};
@@ -97,6 +98,92 @@ fn fund_treasury(amount: Balance) {
         MultiAddress::Id(Treasury::account_id()),
         amount,
     ));
+}
+
+fn activate_with_surplus(surplus: Balance) {
+    fund_treasury(3 * AMOUNT);
+    let reserve = Balances::free_balance(Treasury::account_id()) - EXISTENTIAL_DEPOSIT - surplus;
+    assert_ok!(Treasury::activate_settlement_policy(
+        RuntimeOrigin::root(),
+        reserve
+    ));
+}
+
+#[test]
+fn utility_preserves_commitments_only_for_successful_inner_spends() {
+    ext().execute_with(|| {
+        activate_with_surplus(10 * UNITS);
+        let error = TreasuryError::<Runtime>::InsufficientLiquidity.into();
+        let calls = || vec![spend(7 * UNITS, None), spend(5 * UNITS, None)];
+        let committed = || pallet_treasury::OutstandingCommitments::<Runtime>::get();
+
+        assert_ok!(dispatch(
+            batch(vec![RuntimeCall::Utility(UtilityCall::batch_all {
+                calls: calls()
+            })]),
+            spender(),
+        ));
+        System::assert_last_event(RuntimeEvent::Utility(UtilityEvent::BatchInterrupted {
+            index: 0,
+            error,
+        }));
+        assert_eq!(committed(), Some(0));
+        assert!(!Spends::<Runtime>::contains_key(0));
+
+        assert_ok!(dispatch(batch(calls()), spender()));
+        System::assert_last_event(RuntimeEvent::Utility(UtilityEvent::BatchInterrupted {
+            index: 1,
+            error,
+        }));
+        assert_eq!(committed(), Some(7 * UNITS));
+
+        assert_ok!(dispatch(
+            RuntimeCall::Utility(UtilityCall::force_batch {
+                calls: vec![spend(5 * UNITS, None), spend(3 * UNITS, None)],
+            }),
+            spender(),
+        ));
+        System::assert_has_event(RuntimeEvent::Utility(UtilityEvent::ItemFailed { error }));
+        assert_eq!(committed(), Some(10 * UNITS));
+        assert_eq!(Spends::<Runtime>::iter_keys().count(), 2);
+    });
+}
+
+#[test]
+fn approvals_scheduled_in_pilot_compete_for_liquidity_at_enactment() {
+    ext().execute_with(|| {
+        let tasks = [AMOUNT; 2].map(|amount| {
+            <Scheduler as Anon<BlockNumber, RuntimeCall, OriginCaller>>::schedule(
+                DispatchTime::At(2),
+                None,
+                0,
+                spender().into_caller(),
+                Preimage::bound(spend(amount, None)).unwrap(),
+            )
+            .unwrap()
+        });
+        activate_with_surplus(AMOUNT);
+        System::set_block_number(2);
+        Scheduler::on_initialize(2);
+        let results = [
+            Ok(()),
+            Err(TreasuryError::<Runtime>::InsufficientLiquidity.into()),
+        ];
+        for (task, result) in tasks.into_iter().zip(results) {
+            System::assert_has_event(RuntimeEvent::Scheduler(
+                pallet_scheduler::Event::Dispatched {
+                    task,
+                    id: None,
+                    result,
+                },
+            ));
+        }
+        assert_eq!(
+            pallet_treasury::OutstandingCommitments::<Runtime>::get(),
+            Some(AMOUNT)
+        );
+        assert_eq!(Spends::<Runtime>::iter_keys().count(), 1);
+    });
 }
 
 #[test]
@@ -305,6 +392,10 @@ fn root_and_whitelist_enact_legacy_calls_and_existing_approvals_are_funded() {
         Treasury::on_initialize(period);
 
         assert_eq!(Treasury::pot(), 0);
+        assert_eq!(
+            Balances::free_balance(Treasury::account_id()),
+            EXISTENTIAL_DEPOSIT
+        );
         assert!(Treasury::approvals().is_empty());
         assert_eq!(Balances::free_balance(beneficiary()), 3 * AMOUNT);
         assert_eq!(
@@ -335,32 +426,124 @@ fn root_and_whitelist_enact_legacy_calls_and_existing_approvals_are_funded() {
 }
 
 #[test]
-fn staking_lock_prevents_debit_for_legacy_treasury_settlement() {
+fn staking_lock_limits_legacy_treasury_settlement_to_spendable_funds() {
     ext().execute_with(|| {
         let treasury = Treasury::account_id();
-        fund_treasury(AMOUNT);
+        let beneficiary = beneficiary();
+        let proposer = AccountKeyring::Alice.to_account_id();
+        let bounty_account = Bounties::bounty_account_id(0);
+        let bounty_value = BountyValueMinimum::get();
+        let local_amount = bounty_value + 1;
+        let locked = local_amount + EXISTENTIAL_DEPOSIT;
+        let spend_at = |period_number| {
+            let block = SpendPeriod::get() * period_number;
+            System::set_block_number(block);
+            Treasury::on_initialize(block);
+        };
+
+        fund_treasury(local_amount);
         assert_ok!(Staking::bond(
             RuntimeOrigin::signed(treasury.clone()),
-            AMOUNT,
+            locked,
             pallet_staking::RewardDestination::Staked,
         ));
         assert_ok!(Treasury::spend_local(
             spender(),
-            AMOUNT,
-            MultiAddress::Id(beneficiary()),
+            local_amount,
+            MultiAddress::Id(beneficiary.clone()),
         ));
+        propose_bounty();
+        assert_ok!(Bounties::approve_bounty(spender(), 0));
         let issuance = Balances::total_issuance();
-        let treasury_balance = Balances::free_balance(&treasury);
+
+        spend_at(1);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert_eq!(BountyApprovals::<Runtime>::get().as_slice(), &[0]);
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Approved,
+        );
+        assert_eq!(
+            Balances::reserved_balance(&proposer),
+            BountyDepositBase::get()
+        );
+        assert_eq!(Balances::free_balance(&beneficiary), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), 0);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        // The bounty fits exactly; the local proposal is one base unit short.
+        fund_treasury(bounty_value);
+        spend_at(2);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert!(BountyApprovals::<Runtime>::get().is_empty());
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Funded,
+        );
+        assert_eq!(Balances::reserved_balance(&proposer), 0);
+        assert_eq!(Balances::free_balance(&beneficiary), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        fund_treasury(local_amount);
+        spend_at(3);
+        assert!(Treasury::approvals().is_empty());
+        assert!(Treasury::proposals(0).is_none());
+        assert_eq!(Balances::free_balance(&beneficiary), local_amount);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(Balances::free_balance(&treasury), locked);
+        assert_eq!(Balances::total_issuance(), issuance);
+
+        // An affordable later period must not pay either item again.
+        fund_treasury(local_amount + bounty_value);
+        spend_at(4);
+        assert_eq!(Balances::free_balance(&beneficiary), local_amount);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(
+            Balances::free_balance(&treasury),
+            locked + local_amount + bounty_value
+        );
+        assert_eq!(Balances::total_issuance(), issuance);
+    });
+}
+
+#[test]
+fn unpaid_local_award_stays_queued_while_a_later_award_creates_the_account() {
+    ext().execute_with(|| {
+        let who = beneficiary();
+        fund_treasury(EXISTENTIAL_DEPOSIT + 1);
+        for amount in [1, EXISTENTIAL_DEPOSIT] {
+            assert_ok!(Treasury::spend_local(spender(), amount, who.clone().into()));
+        }
+
         let period = SpendPeriod::get();
         System::set_block_number(period);
         Treasury::on_initialize(period);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert!(Treasury::proposals(0).is_some());
+        assert_eq!(Balances::free_balance(&who), EXISTENTIAL_DEPOSIT);
+        let award = RuntimeEvent::Treasury(TreasuryEvent::Awarded {
+            proposal_index: 0,
+            award: 1,
+            account: who.clone(),
+        });
+        assert!(!System::events().iter().any(|record| record.event == award));
 
-        // Legacy settlement credits the beneficiary before trying to debit the locked pot.
-        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
-        assert_eq!(Balances::free_balance(&treasury), treasury_balance);
-        assert_eq!(Balances::total_issuance(), issuance + AMOUNT);
+        System::set_block_number(2 * period);
+        Treasury::on_initialize(2 * period);
+        System::assert_has_event(award);
         assert!(Treasury::approvals().is_empty());
         assert!(Treasury::proposals(0).is_none());
+        assert_eq!(Balances::free_balance(&who), EXISTENTIAL_DEPOSIT + 1);
+        assert_eq!(Treasury::pot(), 0);
     });
 }
 
@@ -427,7 +610,13 @@ fn modern_payout_can_retry_after_funding_but_pays_only_once() {
         );
         assert_eq!(Balances::free_balance(beneficiary()), 0);
 
-        fund_treasury(AMOUNT);
+        fund_treasury(AMOUNT - 1);
+        assert_noop!(
+            dispatch(payout(), signed()),
+            TreasuryError::<Runtime>::PayoutError
+        );
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        fund_treasury(1);
         assert_ok!(dispatch(payout(), signed()));
         System::assert_last_event(RuntimeEvent::Treasury(TreasuryEvent::Paid {
             index: 0,
@@ -455,6 +644,54 @@ fn modern_payout_can_retry_after_funding_but_pays_only_once() {
         );
         assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
         assert_eq!(Treasury::pot(), 0);
+        assert_eq!(
+            Balances::free_balance(Treasury::account_id()),
+            EXISTENTIAL_DEPOSIT
+        );
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(0));
+    });
+}
+
+#[test]
+fn treasury_settlement_legacy_payout_preserves_ed_before_new_admission() {
+    let mut ext = ext();
+    let approve = || dispatch(spend(AMOUNT, None), spender());
+    ext.execute_with(|| {
+        fund_treasury(AMOUNT - EXISTENTIAL_DEPOSIT);
+        assert_ok!(approve());
+        // Keep the approved spend and its index, but omit post-upgrade accounting.
+        OutstandingCommitments::<Runtime>::kill();
+    });
+    ext.commit_all().unwrap();
+
+    ext.execute_with(|| {
+        let treasury = Treasury::account_id();
+        let legacy = Spends::<Runtime>::get(0).expect("pre-upgrade approval");
+        System::set_block_number(2);
+        Treasury::on_initialize(2);
+        assert_eq!(Balances::free_balance(&treasury), AMOUNT);
+        assert_noop!(
+            Treasury::payout(signed(), 0),
+            TreasuryError::<Runtime>::PayoutError
+        );
+        assert_eq!(Spends::<Runtime>::get(0), Some(legacy));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), None);
+        assert_noop!(approve(), TreasuryError::<Runtime>::LegacySpendsOutstanding);
+
+        fund_treasury(EXISTENTIAL_DEPOSIT);
+        assert_ok!(Treasury::payout(signed(), 0));
+        assert_eq!(Balances::free_balance(&treasury), EXISTENTIAL_DEPOSIT);
+        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
+        assert_ok!(Treasury::check_status(signed(), 0));
+        assert!(!Spends::<Runtime>::contains_key(0));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), None);
+        assert_noop!(approve(), TreasuryError::<Runtime>::LegacySpendsOutstanding);
+
+        System::set_block_number(3);
+        Treasury::on_initialize(3);
+        assert_ok!(approve());
+        assert!(Spends::<Runtime>::contains_key(1));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
     });
 }
 
@@ -505,5 +742,295 @@ fn modern_spends_keep_their_validity_window_and_can_be_voided() {
             dispatch(payout(1), signed()),
             TreasuryError::<Runtime>::InvalidIndex
         );
+    });
+}
+
+#[test]
+fn treasury_settlement_rejects_pending_legacy_queues() {
+    ext().execute_with(|| {
+        let root = RuntimeOrigin::root;
+        let activate = || Treasury::activate_settlement_policy(root(), AMOUNT);
+        fund_treasury(BountyValueMinimum::get() + AMOUNT + CuratorDepositMin::get());
+        assert_ok!(Treasury::spend_local(root(), AMOUNT, beneficiary().into()));
+        assert_noop!(
+            activate(),
+            TreasuryError::<Runtime>::LegacySpendsOutstanding
+        );
+        assert_ok!(Treasury::remove_approval(root(), 0));
+
+        propose_bounty();
+        assert_ok!(Bounties::approve_bounty(root(), 0));
+        assert_noop!(
+            activate(),
+            TreasuryError::<Runtime>::LegacySpendsOutstanding
+        );
+        let period = SpendPeriod::get();
+        System::set_block_number(period);
+        Treasury::on_initialize(period);
+        assert!(BountyApprovals::<Runtime>::get().is_empty());
+        let treasury = Treasury::account_id();
+        assert_ok!(Bounties::propose_curator(
+            root(),
+            0,
+            treasury.clone().into(),
+            1
+        ));
+        let curator = RuntimeOrigin::signed(treasury);
+        assert_ok!(Bounties::accept_curator(curator.clone(), 0));
+        assert_noop!(
+            activate(),
+            TreasuryError::<Runtime>::SettlementPolicyUnavailable
+        );
+        assert_ok!(Bounties::unassign_curator(curator, 0));
+
+        // The funded bounty and a mere proposal are neither outstanding treasury debits.
+        propose_bounty();
+        assert_ok!(activate());
+    });
+}
+
+#[test]
+fn treasury_settlement_reserve_is_root_only_and_spends_settle_once() {
+    ext().execute_with(|| {
+        let root = RuntimeOrigin::root;
+        let treasurer = || RuntimeOrigin::from(CustomOrigin::Treasurer);
+        fund_treasury(3 * AMOUNT);
+        assert_ok!(dispatch(spend(AMOUNT, None), spender()));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+
+        assert_noop!(
+            Treasury::activate_settlement_policy(treasurer(), AMOUNT),
+            DispatchError::BadOrigin,
+        );
+        assert_noop!(
+            Treasury::activate_settlement_policy(root(), 0),
+            TreasuryError::<Runtime>::ZeroReserve,
+        );
+        assert_noop!(
+            Treasury::activate_settlement_policy(root(), 2 * AMOUNT + 1),
+            TreasuryError::<Runtime>::InsufficientLiquidity,
+        );
+        assert_ok!(Treasury::activate_settlement_policy(root(), AMOUNT));
+        assert_noop!(
+            dispatch(
+                RuntimeCall::Treasury(TreasuryCall::increase_reserve { amount: 1 }),
+                treasurer(),
+            ),
+            DispatchError::BadOrigin,
+        );
+        assert_noop!(
+            Treasury::activate_settlement_policy(root(), AMOUNT),
+            TreasuryError::<Runtime>::SettlementPolicyAlreadyActive,
+        );
+        assert_ok!(dispatch(spend(AMOUNT, None), treasurer()));
+        assert_noop!(
+            dispatch(spend(1, None), treasurer()),
+            TreasuryError::<Runtime>::InsufficientLiquidity,
+        );
+        assert_noop!(
+            Treasury::spend_from_reserve(root(), AMOUNT + 1, Box::new(beneficiary()), None),
+            TreasuryError::<Runtime>::InsufficientReserve,
+        );
+
+        let valid_from = System::block_number() + 1;
+        let reserve = RuntimeCall::Treasury(TreasuryCall::spend_from_reserve {
+            amount: AMOUNT,
+            beneficiary: Box::new(beneficiary()),
+            valid_from: Some(valid_from),
+        });
+        assert_noop!(
+            dispatch(reserve.clone(), treasurer()),
+            DispatchError::BadOrigin
+        );
+        let call_hash = BlakeTwo256::hash_of(&reserve);
+        assert_ok!(Whitelist::whitelist_call(root(), call_hash));
+        assert_ok!(Whitelist::dispatch_whitelisted_call_with_preimage(
+            CustomOrigin::WhitelistedCaller.into(),
+            Box::new(reserve),
+        ));
+        System::assert_has_event(RuntimeEvent::Treasury(
+            TreasuryEvent::ReserveSpendApproved {
+                index: 2,
+                amount: AMOUNT,
+                remaining_reserve: 0,
+            },
+        ));
+        assert!(Treasury::settlement_enforced());
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(0));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(3 * AMOUNT));
+        assert_noop!(
+            Treasury::payout(signed(), 2),
+            TreasuryError::<Runtime>::EarlyPayout,
+        );
+
+        assert_ok!(Treasury::payout(signed(), 0));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(2 * AMOUNT));
+        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT);
+        assert_noop!(
+            Treasury::payout(signed(), 0),
+            TreasuryError::<Runtime>::AlreadyAttempted,
+        );
+        assert_ok!(Treasury::check_status(signed(), 0));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(2 * AMOUNT));
+        assert_ok!(Treasury::void_spend(treasurer(), 1));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+
+        let expire_at = valid_from + PayoutSpendPeriod::get();
+        System::set_block_number(expire_at);
+        assert_noop!(
+            Treasury::payout(signed(), 2),
+            TreasuryError::<Runtime>::SpendExpired,
+        );
+        System::set_block_number(expire_at + 1);
+        assert_ok!(Treasury::check_status(signed(), 2));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(0));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(0));
+        assert!(Spends::<Runtime>::iter_keys().next().is_none());
+    });
+}
+
+#[test]
+fn treasury_settlement_deficit_and_failed_payment_do_not_release_commitments() {
+    ext().execute_with(|| {
+        let treasury = Treasury::account_id();
+        fund_treasury(2 * AMOUNT + 1);
+        assert_ok!(Treasury::activate_settlement_policy(
+            RuntimeOrigin::root(),
+            AMOUNT
+        ));
+        assert_ok!(dispatch(spend(AMOUNT, None), spender()));
+        assert_ok!(dispatch(spend(1, None), spender()));
+
+        // The first payment fits on its own, but the freeze leaves the reserve uncovered.
+        let lock = *b"treas///";
+        <Balances as LockableCurrency<_>>::set_lock(
+            lock,
+            &treasury,
+            AMOUNT + EXISTENTIAL_DEPOSIT,
+            WithdrawReasons::all(),
+        );
+        assert_noop!(
+            dispatch(spend(1, None), spender()),
+            TreasuryError::<Runtime>::InsufficientLiquidity,
+        );
+        assert_noop!(
+            Treasury::spend_from_reserve(RuntimeOrigin::root(), 1, Box::new(beneficiary()), None),
+            TreasuryError::<Runtime>::InsufficientLiquidity,
+        );
+        assert_noop!(
+            Treasury::payout(signed(), 0),
+            TreasuryError::<Runtime>::InsufficientLiquidity,
+        );
+        <Balances as LockableCurrency<_>>::remove_lock(lock, &treasury);
+
+        // A transfer below the minimum cannot create the beneficiary. Pay the larger spend first.
+        assert_noop!(
+            Treasury::payout(signed(), 1),
+            TreasuryError::<Runtime>::PayoutError
+        );
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT + 1));
+        assert_ok!(Treasury::payout(signed(), 0));
+        assert_ok!(Treasury::payout(signed(), 1));
+        assert_eq!(
+            Balances::free_balance(&treasury),
+            AMOUNT + EXISTENTIAL_DEPOSIT
+        );
+        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT + 1);
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(0));
+    });
+}
+
+#[test]
+fn treasury_settlement_legacy_awards_only_spend_uncommitted_surplus() {
+    ext().execute_with(|| {
+        fund_treasury(3 * AMOUNT);
+        assert_ok!(Treasury::activate_settlement_policy(
+            RuntimeOrigin::root(),
+            AMOUNT
+        ));
+        assert_ok!(dispatch(spend(AMOUNT, None), spender()));
+        assert_ok!(Treasury::spend_local(
+            RuntimeOrigin::root(),
+            AMOUNT + 1,
+            beneficiary().into(),
+        ));
+        let period = SpendPeriod::get();
+        System::set_block_number(period);
+        Treasury::on_initialize(period);
+        assert_eq!(Treasury::approvals().as_slice(), &[0]);
+        assert_eq!(Balances::free_balance(beneficiary()), 0);
+
+        fund_treasury(1);
+        System::set_block_number(2 * period);
+        Treasury::on_initialize(2 * period);
+        assert!(Treasury::approvals().is_empty());
+        assert_eq!(Balances::free_balance(beneficiary()), AMOUNT + 1);
+        assert_eq!(Treasury::pot(), 2 * AMOUNT);
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
+    });
+}
+
+#[test]
+fn treasury_settlement_bounties_only_spend_uncommitted_surplus() {
+    ext().execute_with(|| {
+        let bounty_value = BountyValueMinimum::get();
+        let bounty_account = Bounties::bounty_account_id(0);
+        let proposer = AccountKeyring::Alice.to_account_id();
+        let funded =
+            RuntimeEvent::Bounties(pallet_bounties::Event::BountyBecameActive { index: 0 });
+        let surplus = bounty_value - 1;
+        fund_treasury(2 * AMOUNT + surplus);
+        assert_ok!(Treasury::activate_settlement_policy(
+            RuntimeOrigin::root(),
+            AMOUNT
+        ));
+        assert_ok!(dispatch(spend(AMOUNT, None), spender()));
+        propose_bounty();
+        assert_ok!(dispatch(
+            RuntimeCall::Bounties(BountyCall::approve_bounty { bounty_id: 0 }),
+            RuntimeOrigin::root(),
+        ));
+
+        let period = SpendPeriod::get();
+        System::set_block_number(period);
+        Treasury::on_initialize(period);
+        System::assert_has_event(RuntimeEvent::Treasury(TreasuryEvent::Spending {
+            budget_remaining: surplus,
+        }));
+        assert!(!System::events().iter().any(|record| record.event == funded));
+        assert_eq!(BountyApprovals::<Runtime>::get().as_slice(), &[0]);
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Approved,
+        );
+        assert_eq!(
+            Balances::reserved_balance(&proposer),
+            BountyDepositBase::get()
+        );
+        assert_eq!(Balances::free_balance(&bounty_account), 0);
+        assert_eq!(Treasury::pot(), 2 * AMOUNT + surplus);
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
+
+        fund_treasury(1);
+        System::set_block_number(2 * period);
+        Treasury::on_initialize(2 * period);
+        System::assert_has_event(funded);
+        assert!(BountyApprovals::<Runtime>::get().is_empty());
+        assert_eq!(
+            pallet_bounties::Bounties::<Runtime>::get(0)
+                .unwrap()
+                .get_status(),
+            BountyStatus::Funded,
+        );
+        assert_eq!(Balances::reserved_balance(&proposer), 0);
+        assert_eq!(Balances::free_balance(&bounty_account), bounty_value);
+        assert_eq!(Treasury::pot(), 2 * AMOUNT);
+        assert_eq!(OutstandingCommitments::<Runtime>::get(), Some(AMOUNT));
+        assert_eq!(SettlementReserve::<Runtime>::get(), Some(AMOUNT));
     });
 }

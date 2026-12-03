@@ -24,6 +24,7 @@ expected_spdx_for() {
         substrate/sp-allocator/* | \
         substrate/pallet-beefy/* | \
         substrate/pallet-session/* | \
+        substrate/pallet-treasury/* | \
         substrate/sp-application-crypto/* | \
         substrate/sp-runtime/* | \
         substrate/sp-session/* | \
@@ -53,6 +54,7 @@ copyright_pattern_for() {
         substrate/runtime-executor/* | \
         substrate/pallet-beefy/* | \
         substrate/pallet-session/* | \
+        substrate/pallet-treasury/* | \
         substrate/sp-allocator/* | \
         substrate/sp-runtime-interface-proc-macro/* | \
         substrate/sp-wasm-interface/* | \
