@@ -388,11 +388,14 @@ jobs:
         run: cargo build -p vara-runtime -F std,try-runtime --locked ${{ matrix.profiles.flags }}
 
       - name: "Test: Download pinned Vara Mainnet snapshot"
+        shell: bash
         run: |
-          # Mainnet vara/11000, block 36389444:
-          # 0xc939bb95522cfa201167cfc3b87d4a36084a38a5e155fc7cbf46106b73e859e5
-          curl --fail --show-error --location https://archive.vara.network/runtime.snap -o vara_ci.snap
-          echo "edd8cafd44a9afc141acdd207bfecb2da0e09e28381c0d62aae8c2d6e05f8e36  vara_ci.snap" | sha256sum --check --strict
+          # Mainnet vara/20101, block 38195964:
+          # 0x47783db627d5bdfc6ea73f1db1f683518904f95a0b4a72792425f05d431b6353
+          curl --fail --silent --show-error --location \
+            https://github.com/gear-tech/gear/releases/download/ci-snapshot-vara-20101-38195964/vara-mainnet-20101-block-38195964.snap.zst \
+            | zstd -d -o vara_ci.snap
+          echo "ed01762555684aa98f0a689d48afe49e485c002b0dd9f9cbee2d3f960c642b7c  vara_ci.snap" | sha256sum --check --strict
 
       - name: "Test: on-runtime-upgrade"
         # Vara has no multi-block migrator; keep the real predecessor for pre/post checks.
