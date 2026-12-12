@@ -7398,7 +7398,7 @@ dependencies = [
 
 [[package]]
 name = "gstd"
-version = "1.10.0"
+version = "1.10.2"
 dependencies = [
  "arrayvec 0.7.6",
  "const_format",
@@ -7419,7 +7419,7 @@ dependencies = [
 
 [[package]]
 name = "gstd-codegen"
-version = "1.10.0"
+version = "1.10.2"
 dependencies = [
  "gprimitives",
  "gstd",
