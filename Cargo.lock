@@ -8506,7 +8506,7 @@ dependencies = [
 
 [[package]]
 name = "gstd"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arrayvec 0.7.6",
  "const_format",
@@ -8528,7 +8528,7 @@ dependencies = [
 
 [[package]]
 name = "gstd-codegen"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "gear-workspace-hack",
  "gprimitives",
