@@ -82,21 +82,32 @@ impl WakeSignals {
     pub(super) fn take(&mut self, reply_to: MessageId) -> Option<WakeSignal> {
         self.signals.remove(&reply_to)
     }
+}
 
-    pub fn poll(&mut self, reply_to: MessageId, cx: &mut Context<'_>) -> ReplyPoll {
-        match self.signals.remove(&reply_to) {
-            None => ReplyPoll::None,
-            Some(mut signal @ WakeSignal { payload: None, .. }) => {
-                signal.waker = Some(cx.waker().clone());
-                self.signals.insert(reply_to, signal);
-                ReplyPoll::Pending
-            }
-            Some(WakeSignal {
-                payload: Some(payload),
-                ..
-            }) => ReplyPoll::Some(payload),
-        }
+pub(crate) fn poll_reply(reply_to: MessageId, cx: &Context<'_>) -> ReplyPoll {
+    let Some(signal) = super::signals().signals.get_mut(&reply_to) else {
+        return ReplyPoll::None;
+    };
+    if let Some(payload) = signal.payload.take() {
+        super::signals().take(reply_to);
+        return ReplyPoll::Some(payload);
     }
+    if signal
+        .waker
+        .as_ref()
+        .is_some_and(|w| w.will_wake(cx.waker()))
+    {
+        return ReplyPoll::Pending;
+    }
+
+    // Both cloning and dropping a waker can re-enter the registry.
+    let waker = cx.waker().clone();
+    let Some(signal) = super::signals().signals.get_mut(&reply_to) else {
+        return ReplyPoll::None;
+    };
+    let previous = signal.waker.replace(waker);
+    drop(previous);
+    ReplyPoll::Pending
 }
 
 pub(super) fn record_reply() {
@@ -125,7 +136,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drop_retires_only_its_registration() {
+    fn replacing_waker_retires_only_its_captured_registration() {
+        struct Capture {
+            sibling: ReplyRegistration,
+            pending: MessageId,
+        }
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                assert!(super::super::signals().waits_for(self.pending));
+            }
+        }
+
         let first = MessageId::from(1);
         let second = MessageId::from(2);
         let owner = MessageId::from(3);
@@ -140,7 +162,22 @@ mod tests {
             );
         }
 
-        drop(ReplyRegistration(first));
+        let capture = Capture {
+            sibling: ReplyRegistration(first),
+            pending: second,
+        };
+        let waker =
+            waker_fn::waker_fn(move || panic!("unexpected wake: {:?}", capture.sibling.id()));
+        assert!(matches!(
+            poll_reply(second, &Context::from_waker(&waker)),
+            ReplyPoll::Pending
+        ));
+        drop(waker);
+        assert!(super::super::signals().waits_for(first));
+        assert!(matches!(
+            poll_reply(second, &Context::from_waker(Waker::noop())),
+            ReplyPoll::Pending
+        ));
         assert!(!super::super::signals().waits_for(first));
         assert_eq!(super::super::signals().owner(second), Some(owner));
         drop(ReplyRegistration(second));

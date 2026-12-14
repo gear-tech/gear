@@ -34,7 +34,7 @@ where
         return Poll::Ready(Err(Error::Timeout(expected, now)));
     }
 
-    match signals().poll(waiting_reply_to, cx) {
+    match async_runtime::poll_reply(waiting_reply_to, cx) {
         ReplyPoll::None => panic!(
             "Somebody created a future with the MessageId that never ended in static replies!"
         ),
