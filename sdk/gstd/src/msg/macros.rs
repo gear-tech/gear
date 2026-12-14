@@ -11,7 +11,7 @@ macro_rules! impl_futures {
     ($f:ident, $r:ty, ($fut:ident, $cx:ident), $p:expr, $($g:tt)?) => {
         impl $( <$g: Decode> )? FusedFuture for $f $( < $g > )? {
             fn is_terminated(&self) -> bool {
-                !signals().waits_for(self.waiting_reply_to)
+                !signals().waits_for(self.registration.id())
             }
         }
 
@@ -30,22 +30,16 @@ macro_rules! impl_futures {
             /// Postpone handling for a maximum amount of blocks that could be paid, that
             /// doesn't exceed a given duration.
             pub fn up_to(self, duration: Option<u32>) -> Result<Self> {
-                async_runtime::locks().lock(
-                    crate::msg::id(),
-                    self.waiting_reply_to,
-                    Lock::up_to(duration.unwrap_or(Config::wait_up_to()))?,
-                );
+                self.registration
+                    .set_lock(Lock::up_to(duration.unwrap_or(Config::wait_up_to()))?);
 
                 Ok(self)
             }
 
             /// Postpone handling for a given specific amount of blocks.
             pub fn exactly(self, duration: Option<u32>) -> Result<Self> {
-                async_runtime::locks().lock(
-                    crate::msg::id(),
-                    self.waiting_reply_to,
-                    Lock::exactly(duration.unwrap_or(Config::wait_for()))?,
-                );
+                self.registration
+                    .set_lock(Lock::exactly(duration.unwrap_or(Config::wait_for()))?);
 
                 Ok(self)
             }
@@ -55,7 +49,7 @@ macro_rules! impl_futures {
             /// This callback will be executed in reply context and consume reply gas, so
             /// adequate `reply_deposit` should be supplied in `*_for_reply` call
             /// that comes before this. Note that the hook will still be executed on reply
-            /// even after original future resolves in timeout.
+            /// even after the original future times out or is dropped.
             ///
             /// # Examples
             ///
@@ -92,7 +86,12 @@ macro_rules! impl_futures {
                 if self.reply_deposit == 0 {
                     return Err(Error::Gstd(crate::errors::UsageError::ZeroReplyDeposit));
                 }
-                async_runtime::reply_hooks().register(self.waiting_reply_to.clone(), f);
+                if async_runtime::reply_hooks()
+                    .try_register(self.registration.id(), f)
+                    .is_err()
+                {
+                    panic!("handle_reply: reply hook for this message_id is already registered");
+                }
 
                 Ok(self)
             }

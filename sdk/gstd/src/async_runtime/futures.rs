@@ -75,10 +75,12 @@ where
     let mut cx = Context::from_waker(&task.waker);
 
     if Pin::new(&mut task.future).poll(&mut cx).is_ready() {
-        super::futures().remove(&msg_id);
-        super::locks().remove_message_entry(msg_id);
+        super::finish_task(msg_id);
         #[cfg(not(feature = "ethexe"))]
-        let _ = critical::take_hook();
+        if let Some(hook) = critical::take_hook() {
+            drop(hook);
+            super::drain_replies(msg_id);
+        }
     } else {
         super::locks().wait(msg_id);
     }

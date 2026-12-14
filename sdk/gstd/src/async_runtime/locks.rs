@@ -122,6 +122,7 @@ impl Default for LockType {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LockContext {
+    Fallback,
     // Used for waiting a reply to message 'MessageId'
     ReplyTo(MessageId),
     // Used for sending a message to sleep until block 'BlockNumber'
@@ -139,13 +140,7 @@ impl LocksMap {
     pub fn wait(&mut self, message_id: MessageId) {
         let map = self.message_locks(message_id);
         if map.is_empty() {
-            // If there is no `waiting_reply_to` id specified, use
-            // the message id as the key of the message lock.
-            //
-            // (this key should be `waiting_reply_to` in general )
-            //
-            // # TODO: refactor it better (#1737)
-            map.insert(LockContext::ReplyTo(message_id), Default::default());
+            map.insert(LockContext::Fallback, Default::default());
         }
 
         // For `deadline <= now`, we are checking them in `crate::msg::async::poll`.
@@ -170,29 +165,26 @@ impl LocksMap {
 
     /// Remove message lock.
     pub fn remove(&mut self, message_id: MessageId, waiting_reply_to: MessageId) {
-        self.message_locks(message_id)
-            .remove(&LockContext::ReplyTo(waiting_reply_to));
+        self.remove_lock(message_id, LockContext::ReplyTo(waiting_reply_to));
     }
 
     /// Inserts a lock for putting a message into sleep.
     pub fn insert_sleep(&mut self, message_id: MessageId, wake_up_at: BlockNumber) {
-        let locks = self.message_locks(message_id);
         let current_block = exec::block_height();
         if current_block < wake_up_at {
-            locks.insert(
+            self.message_locks(message_id).insert(
                 LockContext::Sleep(wake_up_at),
                 Lock::exactly(wake_up_at - current_block)
                     .expect("Never fails with block count > 0"),
             );
         } else {
-            locks.remove(&LockContext::Sleep(wake_up_at));
+            self.remove_sleep(message_id, wake_up_at);
         }
     }
 
     /// Removes a sleep lock.
     pub fn remove_sleep(&mut self, message_id: MessageId, wake_up_at: BlockNumber) {
-        self.message_locks(message_id)
-            .remove(&LockContext::Sleep(wake_up_at));
+        self.remove_lock(message_id, LockContext::Sleep(wake_up_at));
     }
 
     pub(crate) fn insert_mx_lock_monitor(
@@ -214,17 +206,27 @@ impl LocksMap {
     }
 
     pub(crate) fn remove_mx_lock_monitor(&mut self, message_id: MessageId, mutex_id: MutexId) {
-        self.message_locks(message_id)
-            .remove(&LockContext::MxLockMonitor(mutex_id));
+        self.remove_lock(message_id, LockContext::MxLockMonitor(mutex_id));
     }
 
-    pub fn remove_message_entry(&mut self, message_id: MessageId) {
-        // We're removing locks for the message to keep program's state clean.
-        //
-        // The locks for the message may not exist but this is ok, because not all
-        // programs use locks. We'll still try to remove them.
+    pub(super) fn take_reply_ids(
+        &mut self,
+        message_id: MessageId,
+    ) -> Option<impl Iterator<Item = MessageId> + use<>> {
+        let locks = self.0.remove(&message_id)?;
+        Some(locks.into_keys().filter_map(|key| match key {
+            LockContext::ReplyTo(id) => Some(id),
+            _ => None,
+        }))
+    }
 
-        self.0.remove(&message_id);
+    fn remove_lock(&mut self, message_id: MessageId, key: LockContext) {
+        if let hashbrown::hash_map::Entry::Occupied(mut entry) = self.0.entry(message_id) {
+            entry.get_mut().remove(&key);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
     }
 
     /// Check if message is timed out.
@@ -242,5 +244,41 @@ impl LocksMap {
 
     fn message_locks(&mut self, message_id: MessageId) -> &mut BTreeMap<LockContext, Lock> {
         self.0.entry(message_id).or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teardown_takes_only_owned_reply_ids() {
+        let mut locks = LocksMap::default();
+        let owner = MessageId::from(1);
+        let other = MessageId::from(2);
+        let make_lock = || Lock {
+            at: 1,
+            ty: LockType::WaitFor(1),
+        };
+        locks.lock(owner, MessageId::from(3), make_lock());
+        locks.lock(other, owner, make_lock());
+        locks
+            .message_locks(owner)
+            .insert(LockContext::Fallback, make_lock());
+        locks
+            .message_locks(owner)
+            .insert(LockContext::Sleep(2), make_lock());
+
+        assert!(
+            locks
+                .take_reply_ids(owner)
+                .unwrap()
+                .eq([MessageId::from(3)])
+        );
+        locks.remove(owner, MessageId::from(3));
+        locks.remove_sleep(owner, 2);
+        assert!(!locks.0.contains_key(&owner));
+        assert!(locks.take_reply_ids(owner).is_none());
+        assert!(locks.take_reply_ids(other).unwrap().eq([owner]));
     }
 }

@@ -713,6 +713,82 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_wait_does_not_wake_owner_but_delivers_hook() {
+        let sys = System::new();
+        let user = DEFAULT_USER_ALICE;
+        let program = Program::from_binary_with_id(&sys, 137, demo_futures_unordered::WASM_BINARY);
+        let init = program.send(user, (ActorId::zero(), ActorId::zero()));
+        assert!(sys.run_next_block().succeed.contains(&init));
+
+        let owner = program.send(user, demo_futures_unordered::Command::CancelAndContinue);
+        let sent = sys.run_next_block();
+        let request = |payload| Log::builder().source(program.id()).payload_bytes(payload);
+        let cancelled = request(b"cancelled".as_slice());
+        let sibling = request(b"sibling".as_slice());
+        assert!(sent.contains(&cancelled));
+        assert!(sent.contains(&sibling));
+
+        let mailbox = sys.get_mailbox(user);
+        let late_reply = mailbox.reply_bytes(cancelled, b"late", 0).expect("reply");
+        let late = sys.run_next_block();
+        assert!(late.succeed.contains(&late_reply));
+        assert!(late.contains(&request(b"hook ran")));
+        assert!(!late.gas_burned.contains_key(&owner));
+        let cancelled_deadline = sys.run_next_block();
+        assert!(!cancelled_deadline.gas_burned.contains_key(&owner));
+
+        mailbox.reply(sibling, 42u32, 0).expect("reply");
+        let finished = sys.run_next_block();
+        assert!(finished.succeed.contains(&owner));
+        assert!(finished.contains(&request(owner.as_ref()).reply_to(owner)));
+    }
+
+    #[test]
+    fn terminal_task_cleanup_retires_retained_wait_but_keeps_its_hook() {
+        use demo_futures_unordered::Command;
+
+        for through_signal in [false, true] {
+            let sys = System::new();
+            let user = DEFAULT_USER_ALICE;
+            let program =
+                Program::from_binary_with_id(&sys, 137, demo_futures_unordered::WASM_BINARY);
+            let init = program.send(user, (ActorId::zero(), ActorId::zero()));
+            assert!(sys.run_next_block().succeed.contains(&init));
+
+            let other = program.send(user, Command::CancelAndContinue);
+            let owner = program.send(user, Command::FinishWithPendingReply { through_signal });
+            let started = sys.run_next_block();
+            let request =
+                |payload: &[u8]| Log::builder().source(program.id()).payload_bytes(payload);
+            assert!(started.contains(&request(b"retained")));
+            assert!(started.contains(&request(b"second")));
+            assert!(started.contains(&request(b"sibling")));
+            let terminal = if through_signal {
+                let failed = sys.run_next_block();
+                failed.assert_panicked_with(owner, "finish through signal");
+                failed
+            } else {
+                assert!(started.succeed.contains(&owner));
+                started
+            };
+            assert!(terminal.contains(&request(b"reentrant")));
+            assert!(terminal.contains(&request(b"critical")));
+
+            let check = program.send(user, Command::CheckRetainedWait);
+            assert!(sys.run_next_block().succeed.contains(&check));
+
+            let mailbox = sys.get_mailbox(user);
+            mailbox
+                .reply_bytes(request(b"retained"), b"late", 0)
+                .expect("reply to retired wait");
+            mailbox.reply(request(b"sibling"), 42u32, 0).expect("reply");
+            let finished = sys.run_next_block();
+            assert!(finished.contains(&request(b"retained hook ran")));
+            assert!(finished.succeed.contains(&other));
+        }
+    }
+
+    #[test]
     fn test_queued_message_to_failed_program() {
         let sys = System::new();
 

@@ -390,9 +390,9 @@ pub fn async_init(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     }
 ///
 ///     // Registering signal.
-///     crate::async_runtime::signals().register_signal(waiting_reply_to);
+///     let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 ///
-///     Ok(crate::msg::MessageFuture { waiting_reply_to })
+///     Ok(crate::msg::MessageFuture { waiting_reply_to, registration, reply_deposit })
 /// }
 ///
 /// /// Same as [`send_bytes`](self::send_bytes), but the program
@@ -422,10 +422,12 @@ pub fn async_init(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     }
 ///
 ///     // Registering signal.
-///     crate::async_runtime::signals().register_signal(waiting_reply_to);
+///     let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 ///
 ///     Ok(crate::msg::CodecMessageFuture::<D> {
 ///         waiting_reply_to,
+///         registration,
+///         reply_deposit,
 ///         _marker: Default::default(),
 ///     })
 /// }
@@ -499,10 +501,10 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
 
                 // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
+                let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 
-            Ok(crate::msg::MessageFuture { waiting_reply_to, reply_deposit })
-        }
+                Ok(crate::msg::MessageFuture { waiting_reply_to, registration, reply_deposit })
+            }
 
             #[doc = #for_reply_as_docs]
             pub fn #for_reply_as #for_reply_as_generics ( #inputs #variadic ) -> Result<crate::msg::CodecMessageFuture<D>> {
@@ -515,9 +517,9 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
 
                 // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
+                let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 
-                Ok(crate::msg::CodecMessageFuture::<D> { waiting_reply_to, reply_deposit, _marker: Default::default() })
+                Ok(crate::msg::CodecMessageFuture::<D> { waiting_reply_to, registration, reply_deposit, _marker: Default::default() })
             }
         },
         #[cfg(feature = "ethexe")]
@@ -530,9 +532,9 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let waiting_reply_to = #ident #args ?;
 
                 // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
+                let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 
-                Ok(crate::msg::MessageFuture { waiting_reply_to, reply_deposit: 0 })
+                Ok(crate::msg::MessageFuture { waiting_reply_to, registration, reply_deposit: 0 })
             }
 
             #[doc = #for_reply_as_docs]
@@ -541,9 +543,9 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let waiting_reply_to = #ident #args ?;
 
                 // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
+                let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
 
-                Ok(crate::msg::CodecMessageFuture::<D> { waiting_reply_to, reply_deposit: 0, _marker: Default::default() })
+                Ok(crate::msg::CodecMessageFuture::<D> { waiting_reply_to, registration, reply_deposit: 0, _marker: Default::default() })
             }
         },
     }.into()
@@ -551,6 +553,7 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Similar to [`macro@wait_for_reply`], but works with functions that create
 /// programs: It returns a message id with a newly created program id.
+#[cfg(not(feature = "ethexe"))]
 #[proc_macro_attribute]
 pub fn wait_create_program_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
     let function = syn::parse_macro_input!(item as syn::ItemFn);
@@ -586,12 +589,10 @@ pub fn wait_create_program_for_reply(attr: TokenStream, item: TokenStream) -> To
         utils::wait_for_reply_docs(function_ident.to_string(), style);
 
     // Generate arguments.
-    #[cfg_attr(feature = "ethexe", allow(unused_mut))]
     let (mut inputs, variadic) = (function.sig.inputs.clone(), function.sig.variadic.clone());
     let args = utils::get_args(&inputs);
 
     // Add `reply_deposit` argument.
-    #[cfg(not(feature = "ethexe"))]
     inputs.push(syn::parse_quote!(reply_deposit: u64));
 
     // Generate generics.
@@ -606,69 +607,30 @@ pub fn wait_create_program_for_reply(attr: TokenStream, item: TokenStream) -> To
         ),
     );
 
-    match () {
-        #[cfg(not(feature = "ethexe"))]
-        () => quote! {
-            #function
+    quote! {
+        #function
 
-            #[doc = #for_reply_docs]
-            pub fn #for_reply #for_reply_generics ( #inputs #variadic ) -> Result<crate::msg::CreateProgramFuture> {
-                // Function call.
-                let (waiting_reply_to, program_id) = #ident #args ?;
+        #[doc = #for_reply_docs]
+        pub fn #for_reply #for_reply_generics ( #inputs #variadic ) -> Result<crate::msg::CreateProgramFuture> {
+            let (waiting_reply_to, program_id) = #ident #args ?;
+            if reply_deposit != 0 {
+                crate::exec::reply_deposit(waiting_reply_to, reply_deposit)?;
+            }
 
-                // Depositing gas for future reply handling if not zero.
-                if reply_deposit != 0 {
-                    crate::exec::reply_deposit(waiting_reply_to, reply_deposit)?;
-                }
-
-                // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
-
-            Ok(crate::msg::CreateProgramFuture { waiting_reply_to, program_id, reply_deposit })
+            let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
+            Ok(crate::msg::CreateProgramFuture { waiting_reply_to, registration, program_id, reply_deposit })
         }
 
-            #[doc = #for_reply_as_docs]
-            pub fn #for_reply_as #for_reply_as_generics ( #inputs #variadic ) -> Result<crate::msg::CodecCreateProgramFuture<D>> {
-                // Function call.
-                let (waiting_reply_to, program_id) = #ident #args ?;
-
-                // Depositing gas for future reply handling if not zero.
-                if reply_deposit != 0 {
-                    crate::exec::reply_deposit(waiting_reply_to, reply_deposit)?;
-                }
-
-                // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
-
-                Ok(crate::msg::CodecCreateProgramFuture::<D> { waiting_reply_to, program_id, reply_deposit, _marker: Default::default() })
-            }
-        },
-        #[cfg(feature = "ethexe")]
-        () => quote! {
-            #function
-
-            #[doc = #for_reply_docs]
-            pub fn #for_reply #for_reply_generics ( #inputs #variadic ) -> Result<crate::msg::CreateProgramFuture> {
-                // Function call.
-                let (waiting_reply_to, program_id) = #ident #args ?;
-
-                // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
-
-                Ok(crate::msg::CreateProgramFuture { waiting_reply_to, program_id, reply_deposit: 0 })
+        #[doc = #for_reply_as_docs]
+        pub fn #for_reply_as #for_reply_as_generics ( #inputs #variadic ) -> Result<crate::msg::CodecCreateProgramFuture<D>> {
+            let (waiting_reply_to, program_id) = #ident #args ?;
+            if reply_deposit != 0 {
+                crate::exec::reply_deposit(waiting_reply_to, reply_deposit)?;
             }
 
-            #[doc = #for_reply_as_docs]
-            pub fn #for_reply_as #for_reply_as_generics ( #inputs #variadic ) -> Result<crate::msg::CodecCreateProgramFuture<D>> {
-                // Function call.
-                let (waiting_reply_to, program_id) = #ident #args ?;
-
-                // Registering signal.
-                crate::async_runtime::signals().register_signal(waiting_reply_to);
-
-                Ok(crate::msg::CodecCreateProgramFuture::<D> { waiting_reply_to, program_id, reply_deposit: 0, _marker: Default::default() })
-            }
-        },
+            let registration = crate::async_runtime::signals().register_signal(waiting_reply_to);
+            Ok(crate::msg::CodecCreateProgramFuture::<D> { waiting_reply_to, registration, program_id, reply_deposit, _marker: Default::default() })
+        }
     }.into()
 }
 

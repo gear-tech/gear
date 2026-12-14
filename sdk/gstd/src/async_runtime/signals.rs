@@ -18,10 +18,30 @@ pub(crate) enum ReplyPoll {
     Some((Payload, ReplyCode)),
 }
 
-struct WakeSignal {
-    message_id: MessageId,
+pub(super) struct WakeSignal {
+    pub(super) message_id: MessageId,
     payload: Option<(Payload, ReplyCode)>,
     waker: Option<Waker>,
+}
+
+pub(crate) struct ReplyRegistration(MessageId);
+
+impl ReplyRegistration {
+    pub(crate) fn id(&self) -> MessageId {
+        self.0
+    }
+
+    pub(crate) fn set_lock(&self, lock: super::Lock) {
+        if let Some(owner) = super::signals().owner(self.0) {
+            super::locks().lock(owner, self.0, lock);
+        }
+    }
+}
+
+impl Drop for ReplyRegistration {
+    fn drop(&mut self) {
+        super::discard_reply(self.0);
+    }
 }
 
 pub(crate) struct WakeSignals {
@@ -35,7 +55,7 @@ impl WakeSignals {
         }
     }
 
-    pub fn register_signal(&mut self, waiting_reply_to: MessageId) {
+    pub(crate) fn register_signal(&mut self, waiting_reply_to: MessageId) -> ReplyRegistration {
         let message_id = crate::msg::id();
 
         self.signals.insert(
@@ -48,46 +68,119 @@ impl WakeSignals {
         );
 
         crate::async_runtime::locks().lock(message_id, waiting_reply_to, Default::default());
+        ReplyRegistration(waiting_reply_to)
     }
 
-    pub fn record_reply(&mut self) {
-        if let Some(signal) = self
-            .signals
-            .get_mut(&crate::msg::reply_to().expect("Shouldn't be called with incorrect context"))
-        {
-            signal.payload = Some((
-                crate::msg::load_bytes().expect("Failed to load bytes"),
-                crate::msg::reply_code().expect("Shouldn't be called with incorrect context"),
-            ));
-
-            if let Some(waker) = &signal.waker {
-                waker.wake_by_ref();
-            }
-
-            crate::exec::wake(signal.message_id).expect("Failed to wake the message")
-        } else {
-            crate::debug!(
-                "A message has received a reply though it wasn't to receive one, or a processed message has received a reply"
-            );
-        }
+    pub(crate) fn owner(&self, reply_to: MessageId) -> Option<MessageId> {
+        self.signals.get(&reply_to).map(|signal| signal.message_id)
     }
 
     pub fn waits_for(&self, reply_to: MessageId) -> bool {
         self.signals.contains_key(&reply_to)
     }
 
-    pub fn poll(&mut self, reply_to: MessageId, cx: &mut Context<'_>) -> ReplyPoll {
-        match self.signals.remove(&reply_to) {
-            None => ReplyPoll::None,
-            Some(mut signal @ WakeSignal { payload: None, .. }) => {
-                signal.waker = Some(cx.waker().clone());
-                self.signals.insert(reply_to, signal);
-                ReplyPoll::Pending
-            }
-            Some(WakeSignal {
-                payload: Some(payload),
-                ..
-            }) => ReplyPoll::Some(payload),
+    pub(super) fn take(&mut self, reply_to: MessageId) -> Option<WakeSignal> {
+        self.signals.remove(&reply_to)
+    }
+}
+
+pub(crate) fn poll_reply(reply_to: MessageId, cx: &Context<'_>) -> ReplyPoll {
+    let Some(signal) = super::signals().signals.get_mut(&reply_to) else {
+        return ReplyPoll::None;
+    };
+    if let Some(payload) = signal.payload.take() {
+        super::signals().take(reply_to);
+        return ReplyPoll::Some(payload);
+    }
+    if signal
+        .waker
+        .as_ref()
+        .is_some_and(|w| w.will_wake(cx.waker()))
+    {
+        return ReplyPoll::Pending;
+    }
+
+    // Both cloning and dropping a waker can re-enter the registry.
+    let waker = cx.waker().clone();
+    let Some(signal) = super::signals().signals.get_mut(&reply_to) else {
+        return ReplyPoll::None;
+    };
+    let previous = signal.waker.replace(waker);
+    drop(previous);
+    ReplyPoll::Pending
+}
+
+pub(super) fn record_reply() {
+    let reply_to = crate::msg::reply_to().expect("Shouldn't be called with incorrect context");
+    let delivery = super::signals().signals.get_mut(&reply_to).map(|signal| {
+        signal.payload = Some((
+            crate::msg::load_bytes().expect("Failed to load bytes"),
+            crate::msg::reply_code().expect("Shouldn't be called with incorrect context"),
+        ));
+        (signal.message_id, signal.waker.take())
+    });
+    if let Some((owner, waker)) = delivery {
+        if let Some(waker) = waker {
+            waker.wake();
         }
+        crate::exec::wake(owner).expect("Failed to wake the message");
+    } else {
+        crate::debug!(
+            "A message has received a reply though it wasn't to receive one, or a processed message has received a reply"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_waker_retires_only_its_captured_registration() {
+        struct Capture {
+            sibling: ReplyRegistration,
+            pending: MessageId,
+        }
+
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                assert!(super::super::signals().waits_for(self.pending));
+            }
+        }
+
+        let first = MessageId::from(1);
+        let second = MessageId::from(2);
+        let owner = MessageId::from(3);
+        for id in [first, second] {
+            super::super::signals().signals.insert(
+                id,
+                WakeSignal {
+                    message_id: owner,
+                    payload: None,
+                    waker: None,
+                },
+            );
+        }
+
+        let capture = Capture {
+            sibling: ReplyRegistration(first),
+            pending: second,
+        };
+        let waker =
+            waker_fn::waker_fn(move || panic!("unexpected wake: {:?}", capture.sibling.id()));
+        assert!(matches!(
+            poll_reply(second, &Context::from_waker(&waker)),
+            ReplyPoll::Pending
+        ));
+        drop(waker);
+        assert!(super::super::signals().waits_for(first));
+        assert!(matches!(
+            poll_reply(second, &Context::from_waker(Waker::noop())),
+            ReplyPoll::Pending
+        ));
+        assert!(!super::super::signals().waits_for(first));
+        assert_eq!(super::super::signals().owner(second), Some(owner));
+        drop(ReplyRegistration(second));
+        assert!(!super::super::signals().waits_for(second));
     }
 }

@@ -1,11 +1,27 @@
 // Copyright (C) Gear Technologies Inc.
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
+extern crate alloc;
+
 use crate::Command;
-use futures::future;
+use alloc::{sync::Arc, task::Wake};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+use futures::future::{self, FusedFuture};
 use gstd::{MessageId, exec, msg};
 
 static mut TIMEOUT_MESSAGE_ID: Option<MessageId> = None;
+
+struct BufferedReply;
+
+impl Wake for BufferedReply {
+    fn wake(self: Arc<Self>) {
+        msg::send_bytes(msg::source(), b"buffered", 0).expect("confirm reply was buffered");
+    }
+}
 
 #[gstd::async_main]
 async fn main() {
@@ -49,11 +65,12 @@ async fn main() {
         Command::SendTimeout(to, duration) => {
             unsafe { TIMEOUT_MESSAGE_ID = Some(msg::id()) };
 
-            let reply = msg::send_bytes_for_reply(to, b"", 0, 0)
+            let mut wait = msg::send_bytes_for_reply(to, b"", 0, 0)
                 .expect("send message failed")
                 .up_to(Some(duration))
-                .expect("Invalid wait duration.")
-                .await;
+                .expect("Invalid wait duration.");
+            let reply = (&mut wait).await;
+            assert!(wait.is_terminated());
 
             if let Err(e) = reply {
                 if e.timed_out() {
@@ -62,6 +79,29 @@ async fn main() {
                     panic!("timeout has not been triggered.")
                 }
             }
+        }
+        Command::PollBufferedReply(to, deadline, poll_after) => {
+            let mut wait = msg::send_bytes_for_reply(to, b"ping", 0, 1_000_000_000)
+                .expect("send message failed")
+                .up_to(Some(deadline))
+                .expect("Invalid wait duration.");
+            assert_eq!(
+                Pin::new(&mut wait).poll(&mut Context::from_waker(&Waker::from(Arc::new(
+                    BufferedReply,
+                )))),
+                Poll::Pending,
+            );
+
+            exec::sleep_for(poll_after).await;
+            let reply = (&mut wait).await;
+            assert!(wait.is_terminated());
+            match reply {
+                Ok(payload) => msg::send_bytes(to, payload, 0).expect("send message failed"),
+                Err(err) if err.timed_out() => {
+                    msg::send_bytes(to, b"timeout", 0).expect("send message failed")
+                }
+                Err(err) => panic!("Unexpected reply error: {err:?}"),
+            };
         }
         Command::JoinTimeout(to, duration_a, duration_b) => {
             // Join two waited messages, futures complete at

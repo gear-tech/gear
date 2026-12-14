@@ -6226,6 +6226,71 @@ fn test_wait_timeout() {
 }
 
 #[test]
+fn test_buffered_reply_at_wait_deadline() {
+    use demo_wait_timeout::{Command, WASM_BINARY};
+
+    let deadline = 5;
+    for (poll_after, expected) in [
+        (deadline - 1, b"pong".as_slice()),
+        (deadline, b"timeout".as_slice()),
+        (deadline + 1, b"timeout".as_slice()),
+    ] {
+        new_test_ext().execute_with(|| {
+            assert_ok!(Gear::upload_program(
+                RuntimeOrigin::signed(USER_1),
+                WASM_BINARY.to_vec(),
+                DEFAULT_SALT.to_vec(),
+                EMPTY_PAYLOAD.to_vec(),
+                10_000_000,
+                0,
+                false,
+            ));
+            let program_id = get_last_program_id();
+            run_to_next_block(None);
+
+            assert_ok!(Gear::send_message(
+                RuntimeOrigin::signed(USER_1),
+                program_id,
+                Command::PollBufferedReply(USER_2.cast(), deadline, poll_after).encode(),
+                30_000_000_000,
+                0,
+                false,
+            ));
+            run_to_next_block(None);
+            let started_at = System::block_number();
+
+            let (request, _) = MailboxOf::<Test>::iter_key(USER_2)
+                .find(|(msg, _)| msg.payload_bytes() == b"ping")
+                .expect("outgoing request");
+            assert_ok!(Gear::send_reply(
+                RuntimeOrigin::signed(USER_2),
+                request.id(),
+                b"pong".to_vec(),
+                10_000_000_000,
+                0,
+                false,
+            ));
+            run_to_next_block(None);
+            assert!(
+                MailboxOf::<Test>::iter_key(USER_2)
+                    .any(|(msg, _)| msg.payload_bytes() == b"buffered")
+            );
+
+            run_to_block(started_at + u64::from(poll_after) - 1, None);
+            assert!(
+                MailboxOf::<Test>::iter_key(USER_2)
+                    .all(|(msg, _)| msg.payload_bytes() == b"buffered")
+            );
+            run_to_next_block(None);
+            let (outcome, _) = MailboxOf::<Test>::iter_key(USER_2)
+                .find(|(msg, _)| msg.payload_bytes() != b"buffered")
+                .expect("reported outcome");
+            assert_eq!(outcome.payload_bytes(), expected, "poll after {poll_after}");
+        });
+    }
+}
+
+#[test]
 fn test_join_wait_timeout() {
     use demo_wait_timeout::{Command, WASM_BINARY};
 

@@ -18,6 +18,9 @@ pub enum Command {
     Unordered,
     Select,
     Join,
+    CancelAndContinue,
+    FinishWithPendingReply { through_signal: bool },
+    CheckRetainedWait,
 }
 
 #[cfg(not(feature = "std"))]

@@ -3,7 +3,7 @@
 
 use crate::MessageId;
 use alloc::boxed::Box;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry};
 
 pub(crate) struct HooksMap(HashMap<MessageId, Box<dyn FnOnce()>>);
 
@@ -12,23 +12,49 @@ impl HooksMap {
         Self(HashMap::new())
     }
 
-    /// Register hook to be executed when a reply for message_id is received.
-    pub(crate) fn register<F: FnOnce() + 'static>(&mut self, mid: MessageId, f: F) {
-        if self.0.contains_key(&mid) {
-            panic!("handle_reply: reply hook for this message_id is already registered");
+    /// Register a reply hook, returning it untouched if a hook already exists.
+    pub(crate) fn try_register<F: FnOnce() + 'static>(
+        &mut self,
+        mid: MessageId,
+        f: F,
+    ) -> Result<(), F> {
+        match self.0.entry(mid) {
+            Entry::Vacant(entry) => {
+                entry.insert(Box::new(f));
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(f),
         }
-        self.0.insert(mid, Box::new(f));
     }
 
-    /// Execute hook for message_id (if registered)
-    pub(crate) fn execute_and_remove(&mut self, message_id: MessageId) {
-        if let Some(f) = self.0.remove(&message_id) {
-            f();
-        }
+    pub(crate) fn take(&mut self, message_id: MessageId) -> Option<Box<dyn FnOnce()>> {
+        self.0.remove(&message_id)
     }
+}
 
-    /// Clear hook for message_id without executing it.
-    pub(crate) fn remove(&mut self, message_id: MessageId) {
-        self.0.remove(&message_id);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::rc::Rc;
+
+    #[test]
+    fn duplicate_hook_returns_its_captures_and_keeps_the_original() {
+        let mut hooks = HooksMap::new();
+        let id = MessageId::from(1);
+        let original = Rc::new(());
+        let rejected = Rc::new(());
+        let captured = original.clone();
+        assert!(hooks.try_register(id, move || drop(captured)).is_ok());
+
+        let captured = rejected.clone();
+        let duplicate = hooks
+            .try_register(id, move || drop(captured))
+            .expect_err("keep the original hook");
+        assert_eq!(Rc::strong_count(&rejected), 2);
+        drop(duplicate);
+        assert_eq!(Rc::strong_count(&rejected), 1);
+        assert_eq!(Rc::strong_count(&original), 2);
+        hooks.take(id).expect("original hook")();
+        assert_eq!(Rc::strong_count(&original), 1);
     }
 }

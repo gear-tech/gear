@@ -29,4 +29,5 @@ pub enum Command {
     SendTimeout(ActorId, u32),
     JoinTimeout(ActorId, u32, u32),
     SelectTimeout(ActorId, u32, u32),
+    PollBufferedReply(ActorId, u32, u32),
 }
