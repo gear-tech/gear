@@ -4,6 +4,8 @@ description: Configure the platform linker for Rust builds.
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/setup-apt
+
     - name: "Install: mold"
       if: runner.os == 'Linux'
       uses: nick-fields/retry@v4
@@ -13,10 +15,6 @@ runs:
         retry_wait_seconds: 10
         command: |
           set -e
-          # The hosted Azure HTTP mirror can stall; use the official HTTPS archive.
-          if [[ "$(dpkg --print-architecture)" == amd64 && -f /etc/apt/apt-mirrors.txt ]]; then
-            printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          fi
           sudo apt-get update
           sudo apt-get install -y mold
 

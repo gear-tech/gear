@@ -1,0 +1,21 @@
+name: setup-apt
+description: Configure APT sources on GitHub-hosted Ubuntu runners.
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Ubuntu package sources
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        # The unused Microsoft Ubuntu feed can return 403 and block all APT updates.
+        for source in /etc/apt/sources.list.d/*.{list,sources}; do
+          if [[ -f "$source" ]] && grep -qF 'packages.microsoft.com/ubuntu/' "$source"; then
+            sudo mv "$source" "$source.disabled"
+          fi
+        done
+
+        # The hosted Azure HTTP mirror can stall; use the official HTTPS archive.
+        if [[ "$(dpkg --print-architecture)" == amd64 && -f /etc/apt/apt-mirrors.txt ]]; then
+          printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+        fi

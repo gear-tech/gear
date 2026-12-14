@@ -55,6 +55,8 @@ jobs:
       - name: "Environment: Install Protoc"
         uses: StackOverflowExcept1on/setup-protoc@node24
 
+      - uses: ./.github/actions/setup-apt
+
       - name: "Environment: Build dependencies"
         run: |
           sudo apt update -y
