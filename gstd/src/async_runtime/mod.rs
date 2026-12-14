@@ -25,7 +25,7 @@ mod reply_hooks;
 
 pub use self::futures::message_loop;
 pub(crate) use locks::Lock;
-pub(crate) use signals::{ReplyPoll, ReplyRegistration};
+pub(crate) use signals::{ReplyPoll, ReplyRegistration, poll_reply};
 
 #[cfg(not(feature = "ethexe"))]
 pub(crate) use reply_hooks::HooksMap;
