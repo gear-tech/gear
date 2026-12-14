@@ -227,15 +227,12 @@ impl LocksMap {
     pub(super) fn take_reply_ids(
         &mut self,
         message_id: MessageId,
-    ) -> impl Iterator<Item = MessageId> + use<> {
-        self.0
-            .remove(&message_id)
-            .into_iter()
-            .flat_map(BTreeMap::into_keys)
-            .filter_map(|key| match key {
-                LockContext::ReplyTo(id) => Some(id),
-                _ => None,
-            })
+    ) -> Option<impl Iterator<Item = MessageId> + use<>> {
+        let locks = self.0.remove(&message_id)?;
+        Some(locks.into_keys().filter_map(|key| match key {
+            LockContext::ReplyTo(id) => Some(id),
+            _ => None,
+        }))
     }
 
     fn remove_lock(&mut self, message_id: MessageId, key: LockContext) {
@@ -287,11 +284,16 @@ mod tests {
             .message_locks(owner)
             .insert(LockContext::Sleep(2), make_lock());
 
-        assert!(locks.take_reply_ids(owner).eq([MessageId::from(3)]));
+        assert!(
+            locks
+                .take_reply_ids(owner)
+                .unwrap()
+                .eq([MessageId::from(3)])
+        );
         locks.remove(owner, MessageId::from(3));
         locks.remove_sleep(owner, 2);
         assert!(!locks.0.contains_key(&owner));
-        assert_eq!(locks.take_reply_ids(owner).next(), None);
-        assert!(locks.take_reply_ids(other).eq([owner]));
+        assert!(locks.take_reply_ids(owner).is_none());
+        assert!(locks.take_reply_ids(other).unwrap().eq([owner]));
     }
 }

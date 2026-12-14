@@ -76,8 +76,15 @@ fn finish_task(msg_id: crate::MessageId) {
     let task = futures().remove(&msg_id);
     drop(task);
 
-    for reply_to in locks().take_reply_ids(msg_id) {
-        discard_reply(reply_to);
+    drain_replies(msg_id);
+}
+
+fn drain_replies(msg_id: crate::MessageId) {
+    // Dropping a stored waker can register more replies under a fresh owner bucket.
+    while let Some(ids) = locks().take_reply_ids(msg_id) {
+        for reply_to in ids {
+            discard_reply(reply_to);
+        }
     }
 }
 
@@ -108,4 +115,6 @@ pub fn handle_signal() {
     critical::take_and_execute();
 
     finish_task(msg_id);
+    // Sends during signal cleanup belong to the signal dispatch, not the failed task.
+    drain_replies(crate::msg::id());
 }

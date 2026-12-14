@@ -92,7 +92,10 @@ where
     if Pin::new(&mut task.future).poll(&mut cx).is_ready() {
         super::finish_task(msg_id);
         #[cfg(not(feature = "ethexe"))]
-        let _ = critical::take_hook();
+        if let Some(hook) = critical::take_hook() {
+            drop(hook);
+            super::drain_replies(msg_id);
+        }
     } else {
         super::locks().wait(msg_id);
     }
