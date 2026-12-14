@@ -553,7 +553,7 @@ pub fn wait_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Similar to [`macro@wait_for_reply`], but works with functions that create
 /// programs: It returns a message id with a newly created program id.
-#[cfg(not(feature = "ethexe"))]
+// Gate `gstd::prog` instead: the host macro can have `ethexe` enabled for a Vara target.
 #[proc_macro_attribute]
 pub fn wait_create_program_for_reply(attr: TokenStream, item: TokenStream) -> TokenStream {
     let function = syn::parse_macro_input!(item as syn::ItemFn);
