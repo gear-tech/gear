@@ -48,6 +48,8 @@ jobs:
       - name: "Install: Rust toolchain"
         uses: ./.github/actions/install-rust
 
+      - uses: ./.github/actions/setup-apt
+
       - name: "Install: Compilation environment"
         uses: ./.github/actions/setup-compilation-env
         with:
