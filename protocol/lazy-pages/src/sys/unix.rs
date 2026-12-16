@@ -32,22 +32,6 @@ cfg_if! {
         }
     } else if #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))] {
         unsafe fn ucontext_get_write(ucontext: *mut nix::libc::ucontext_t) -> Option<bool> {
-            /// TODO: remove once https://github.com/rust-lang/libc/pull/5189 lands in `libc-0.2`
-            /// `libc::ucontext_t` is bit different on Android, it has `__padding`:
-            /// - https://github.com/rust-lang/libc/issues/5159
-            /// - https://android.googlesource.com/platform/bionic/+/refs/tags/ndk-r29/libc/include/sys/ucontext.h#102
-            #[cfg(target_os = "android")]
-            #[repr(C)]
-            struct android_ucontext_t {
-                uc_flags: nix::libc::c_ulong,
-                uc_link: *mut nix::libc::ucontext_t,
-                uc_stack: nix::libc::stack_t,
-                uc_sigmask: nix::libc::sigset_t,
-                __padding: [u8; 128 - size_of::<nix::libc::sigset_t>()],
-                uc_mcontext: nix::libc::mcontext_t,
-            }
-            #[cfg(target_os = "android")]
-            let ucontext = ucontext as *mut android_ucontext_t;
             let esr = unix_aarch64::get_esr(&unsafe { &*ucontext }.uc_mcontext).expect("Failed to get ESR");
             // Use the WNR bit to determine if it was a write access.
             // See https://developer.arm.com/documentation/ddi0595/2021-03/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-?lang=en#fieldset_0-24_0_15-6_6
